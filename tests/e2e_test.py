@@ -27,6 +27,8 @@ import unittest
 
 ADBCAT_BIN = os.path.abspath(os.environ.get("ADBCAT_BIN", "./adbcat"))
 STARTUP_TIMEOUT = 10
+# The server checks that the adb server is reachable with one throwaway connection.
+PROBE_CONNECTIONS = 1
 IO_TIMEOUT = float(os.environ.get("ADBCAT_TEST_TIMEOUT", "20"))
 
 
@@ -34,6 +36,17 @@ def free_port():
     with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
         s.bind(("::", 0))
         return s.getsockname()[1]
+
+
+def non_loopback_address():
+    """An IPv4 address of this machine that is not loopback, if it has one."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))  # TEST-NET-1; nothing is sent
+            address = s.getsockname()[0]
+    except OSError:
+        return None
+    return None if address.startswith("127.") else address
 
 
 def recv_exact(sock, n):
@@ -134,6 +147,16 @@ class Process:
     def alive(self):
         return self.proc.poll() is None
 
+    def wait_for_exit(self, timeout=STARTUP_TIMEOUT):
+        try:
+            return self.proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise TimeoutError(f"still running; output so far: {self.lines}")
+
+    def output(self):
+        self._reader.join(timeout=2)
+        return "\n".join(self.lines)
+
     def stop(self):
         if self.alive():
             self.proc.terminate()
@@ -152,7 +175,8 @@ class Process:
 class Relay:
     """A gateway + server + client + echo service, all on loopback."""
 
-    def __init__(self, cleartext=True, tls_dir=None):
+    def __init__(self, cleartext=True, tls_dir=None, gateway_host="localhost"):
+        self.gateway_host = gateway_host
         self.cleartext = cleartext
         self.tls_dir = tls_dir
         self.env = dict(os.environ)
@@ -182,9 +206,14 @@ class Relay:
         threading.Thread(target=self.echo.serve_forever, daemon=True).start()
         return self.echo
 
+    def spawn_server(self):
+        return self.spawn(
+            self.common + ["-h", self.gateway_host, "-u", str(self.gateway_port),
+                           "-p", str(self.echo.server_address[1])])
+
     def start_server(self):
         self.server = self.spawn(
-            self.common + ["-h", "localhost", "-u", str(self.gateway_port),
+            self.common + ["-h", self.gateway_host, "-u", str(self.gateway_port),
                            "-p", str(self.echo.server_address[1])])
         match = self.server.wait_for_line(r"shared via adbcat at ([0-9a-f]{32})")
         self.session_key = match.group(1)
@@ -193,7 +222,7 @@ class Relay:
     def start_client(self, session_key=None):
         self.client_port = free_port()
         self.client = self.spawn(
-            self.common + ["-h", "localhost", "-u", str(self.gateway_port),
+            self.common + ["-h", self.gateway_host, "-u", str(self.gateway_port),
                            "-p", str(self.client_port),
                            session_key or self.session_key])
         self.client.wait_for_line(r"Listening on")
@@ -287,7 +316,6 @@ class BasicRelayTests(RelayTestCase):
                 self.assertEqual(self.roundtrip(sock, payload), payload)
         self.assert_all_alive()
 
-    @unittest.expectedFailure  # issue #12: the server exits after a client disconnects
     def test_sequential_connections(self):
         # Every adb command is its own TCP connection, so the relay has to
         # survive clients coming and going.
@@ -299,7 +327,6 @@ class BasicRelayTests(RelayTestCase):
                                  self.relay.dump())
         self.assert_all_alive()
 
-    @unittest.expectedFailure  # issue #12: the server exits after a client disconnects
     def test_concurrent_connections(self):
         self.relay.start()
         errors = []
@@ -346,10 +373,12 @@ class BasicRelayTests(RelayTestCase):
             self.roundtrip(sock, b"hello")
         deadline = time.time() + IO_TIMEOUT
         while time.time() < deadline:
-            if self.relay.echo.connections_closed >= 1:
+            if self.relay.echo.connections_closed >= 1 + PROBE_CONNECTIONS:
                 break
             time.sleep(0.05)
-        self.assertEqual(self.relay.echo.connections_closed, 1, self.relay.dump())
+        self.assertEqual(self.relay.echo.connections_opened, 1 + PROBE_CONNECTIONS)
+        self.assertEqual(self.relay.echo.connections_closed, 1 + PROBE_CONNECTIONS,
+                         self.relay.dump())
         self.assert_all_alive()
 
     def test_adb_side_close_reaches_client(self):
@@ -376,9 +405,113 @@ class BasicRelayTests(RelayTestCase):
             self.assertEqual(self.roundtrip(a, b"from-a-again"), b"from-a-again")
         self.assert_all_alive()
 
+    def test_unknown_session_key_is_refused(self):
+        self.relay.start()
+        self.relay.start_client(session_key="00112233445566778899aabbccddeeff")
+        with self.relay.connect() as sock:
+            sock.sendall(b"host:version")
+            self.assertEqual(sock.recv(100), b"", self.relay.dump())
+        self.relay.client.wait_for_line(r"Check the session key")
+        self.assert_all_alive()
+
+    def test_slow_reader_gets_everything(self):
+        # The receiver dawdles, so every hop has to apply back-pressure
+        # instead of buffering without bound or dropping data.
+        self.relay.start()
+        payload = os.urandom(6 * 1024 * 1024)
+        received = hashlib.sha256()
+        with self.relay.connect() as sock:
+            sender = threading.Thread(target=sock.sendall, args=(payload,))
+            sender.start()
+            time.sleep(1.5)
+            remaining = len(payload)
+            while remaining:
+                chunk = sock.recv(min(remaining, 1 << 16))
+                self.assertTrue(chunk, self.relay.dump())
+                received.update(chunk)
+                remaining -= len(chunk)
+            sender.join(IO_TIMEOUT)
+        self.assertEqual(received.hexdigest(), hashlib.sha256(payload).hexdigest())
+        self.assert_all_alive()
+
+    def test_stalled_connection_going_away_does_not_block_the_others(self):
+        self.relay.start()
+        stalled = self.relay.connect()
+        # Nobody reads the echo, so this backs up through the whole relay.
+        stalled.setblocking(False)
+        payload = os.urandom(1 << 16)
+        deadline = time.time() + 5
+        sent = 0
+        while time.time() < deadline and sent < 16 * 1024 * 1024:
+            try:
+                sent += stalled.send(payload)
+            except BlockingIOError:
+                time.sleep(0.05)
+        stalled.close()
+        with self.relay.connect() as sock:
+            self.assertEqual(self.roundtrip(sock, b"still here"), b"still here",
+                             self.relay.dump())
+        self.assert_all_alive()
+
+    def test_client_only_listens_on_loopback(self):
+        address = non_loopback_address()
+        if address is None:
+            self.skipTest("this machine has no non-loopback IPv4 address")
+        self.relay.start()
+        with self.assertRaises(OSError):
+            socket.create_connection((address, self.relay.client_port), timeout=2).close()
+
+
+class CommandLineTests(unittest.TestCase):
+    def run_adbcat(self, *args):
+        process = Process(list(args))
+        self.addCleanup(process.stop)
+        return process
+
+    def test_session_key_must_be_hex(self):
+        process = self.run_adbcat("-c", "-h", "localhost", "z" * 32)
+        self.assertNotEqual(process.wait_for_exit(), 0)
+        self.assertIn("Malformed session key", process.output())
+
+    def test_unknown_option_is_rejected(self):
+        process = self.run_adbcat("-x", "gateway")
+        self.assertNotEqual(process.wait_for_exit(), 0)
+        self.assertIn("Usage:", process.output())
+
+    def test_invalid_port_is_rejected(self):
+        process = self.run_adbcat("-c", "-u", "80abc", "gateway")
+        self.assertNotEqual(process.wait_for_exit(), 0)
+        self.assertIn("Invalid gateway port", process.output())
+
+    def test_gateway_does_not_need_to_resolve_a_gateway_host(self):
+        process = self.run_adbcat("-c", "-h", "does-not-exist.invalid",
+                                  "-u", str(free_port()), "gateway")
+        process.wait_for_line(r"Listening on")
+        self.assertTrue(process.alive())
+
+    def test_output_is_not_held_back_when_piped(self):
+        proc = subprocess.Popen(
+            [ADBCAT_BIN, "-c", "-u", str(free_port()), "gateway"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT)
+        try:
+            seen = []
+            watchdog = threading.Timer(STARTUP_TIMEOUT, proc.kill)
+            watchdog.start()
+            for line in proc.stdout:
+                seen.append(line)
+                if b"Listening on" in line:
+                    break
+            watchdog.cancel()
+            self.assertTrue(seen and b"Listening on" in seen[-1], seen)
+        finally:
+            proc.kill()
+            proc.wait()
+            proc.stdout.close()
+
 
 MAGIC = bytes([15, 7, 20, 1, 3, 2, 4, 1])
-FRAME_HEADER = struct.Struct("=5sIQ")  # type, client id, payload length
+FRAME_HEADER = struct.Struct("<5sIQ")  # type, client id, payload length (little-endian)
 
 
 class GatewayProtocolTests(RelayTestCase):
@@ -471,12 +604,241 @@ class GatewayProtocolTests(RelayTestCase):
         self.assertEqual(client.recv(10), b"")
         self.assert_all_alive()
 
+    def test_gateway_confirms_every_closed_client(self):
+        server, key = self.open_server()
+        client = self.open_client(key)
+        client.sendall(b"hello")
+        _, client_id, _ = self.read_frame(server)
+        server.sendall(FRAME_HEADER.pack(b"CLOSE", client_id, 0))
+        self.assertEqual(self.read_frame(server), (b"CLOSE", client_id, b""))
+        self.assertEqual(client.recv(10), b"")
+
+    def test_client_ids_are_not_reused(self):
+        server, key = self.open_server()
+        seen = set()
+        for _ in range(5):
+            client = self.open_client(key)
+            client.sendall(b"x")
+            _, client_id, _ = self.read_frame(server)
+            client.close()
+            self.assertEqual(self.read_frame(server), (b"CLOSE", client_id, b""))
+            self.assertNotIn(client_id, seen)
+            seen.add(client_id)
+
+    def test_absurd_frame_length_is_harmless(self):
+        server, key = self.open_server()
+        client = self.open_client(key)
+        client.sendall(b"x")
+        _, client_id, _ = self.read_frame(server)
+        server.sendall(FRAME_HEADER.pack(b"FWARD", client_id, 1 << 62) + b"payload")
+        self.assertEqual(recv_exact(client, 7), b"payload")
+        self.assert_all_alive()
+
+    def test_frames_for_unknown_clients_are_dropped(self):
+        server, key = self.open_server()
+        client = self.open_client(key)
+        client.sendall(b"x")
+        _, client_id, _ = self.read_frame(server)
+        server.sendall(FRAME_HEADER.pack(b"FWARD", client_id + 1000, 6) + b"nobody"
+                       + FRAME_HEADER.pack(b"CLOSE", client_id + 1000, 0)
+                       + FRAME_HEADER.pack(b"FWARD", client_id, 4) + b"mine")
+        self.assertEqual(recv_exact(client, 4), b"mine")
+        self.assert_all_alive()
+
+    def test_unknown_session_does_not_stall_the_gateway(self):
+        stranger = self.open_client(os.urandom(16), b"is anybody there")
+        self.assertEqual(stranger.recv(10), b"")
+        # the gateway still serves everybody else
+        server, key = self.open_server()
+        client = self.open_client(key, b"hello")
+        self.assertEqual(self.read_frame(server)[2], b"hello")
+        self.assert_all_alive()
+
+    def test_malformed_frame_ends_the_session(self):
+        server, key = self.open_server()
+        client = self.open_client(key)
+        client.sendall(b"x")
+        self.read_frame(server)
+        server.sendall(b"NONSENSE" * 4)
+        self.assertEqual(client.recv(10), b"")
+        self.assert_all_alive()
+
+    def test_server_disconnect_closes_its_clients(self):
+        server, key = self.open_server()
+        other_server, other_key = self.open_server()
+        client = self.open_client(key)
+        bystander = self.open_client(other_key)
+        client.sendall(b"x")
+        self.read_frame(server)
+        bystander.sendall(b"y")
+        _, bystander_id, _ = self.read_frame(other_server)
+        server.close()
+        self.assertEqual(client.recv(10), b"")
+        # a client of another session is not affected
+        other_server.sendall(FRAME_HEADER.pack(b"FWARD", bystander_id, 2) + b"ok")
+        self.assertEqual(recv_exact(bystander, 2), b"ok")
+
+    def test_session_key_cannot_be_joined_after_its_server_left(self):
+        server, key = self.open_server()
+        server.close()
+        time.sleep(0.2)
+        client = self.open_client(key, b"hello")
+        self.assertEqual(client.recv(10), b"")
+
+    def test_stalled_client_leaving_unblocks_its_session(self):
+        server, key = self.open_server()
+        stalled = self.open_client(key)
+        stalled.sendall(b"x")
+        _, stalled_id, _ = self.read_frame(server)
+        reader = self.open_client(key)
+        reader.sendall(b"y")
+        _, reader_id, _ = self.read_frame(server)
+
+        # Far more than the gateway is willing to buffer for a client that
+        # does not read, so the gateway stops reading from the server.
+        blob = bytes(8 * 1024 * 1024)
+        flood = threading.Thread(
+            target=lambda: server.sendall(
+                FRAME_HEADER.pack(b"FWARD", stalled_id, len(blob)) + blob
+                + FRAME_HEADER.pack(b"FWARD", reader_id, 4) + b"done"),
+            daemon=True)
+        flood.start()
+        time.sleep(1)
+        self.assertTrue(flood.is_alive(), "the gateway buffered 8MB for a stalled client")
+        stalled.close()
+        self.assertEqual(recv_exact(reader, 4), b"done")
+        flood.join(IO_TIMEOUT)
+        self.assert_all_alive()
+
+    def test_client_reset_during_transfer(self):
+        server, key = self.open_server()
+        client = self.open_client(key)
+        client.sendall(b"x")
+        _, client_id, _ = self.read_frame(server)
+        blob = bytes(1024 * 1024)
+        server.sendall(FRAME_HEADER.pack(b"FWARD", client_id, len(blob)) + blob)
+        # SO_LINGER 0 turns close() into a TCP reset
+        client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        client.close()
+        self.assertEqual(self.read_frame(server), (b"CLOSE", client_id, b""))
+        self.assert_all_alive()
+
+    def test_silent_connection_is_dropped(self):
+        sock = self.relay.connect_gateway_raw()
+        self.addCleanup(sock.close)
+        started = time.time()
+        self.assertEqual(sock.recv(10), b"")
+        self.assertLess(time.time() - started, 15)
+
     def test_bad_magic_is_rejected(self):
         sock = self.relay.connect_gateway_raw()
         self.addCleanup(sock.close)
         sock.sendall(b"GET / HTTP/1.1\r\n\r\n")
         self.assertEqual(sock.recv(10), b"")
         self.assert_all_alive()
+
+
+class ServerProtocolTests(RelayTestCase):
+    """Runs the server against a scripted gateway."""
+
+    def setUp(self):
+        super().setUp()
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(self.listener.close)
+        self.listener.settimeout(IO_TIMEOUT)
+        self.relay.gateway_host = "127.0.0.1"
+        self.relay.gateway_port = self.listener.getsockname()[1]
+        self.relay.start_echo()
+        self.server = self.relay.spawn_server()
+
+    def accept_server(self):
+        # the server probes the gateway with a throwaway connection first
+        while True:
+            conn, _ = self.listener.accept()
+            conn.settimeout(IO_TIMEOUT)
+            hello = conn.recv(14)
+            if hello:
+                break
+            conn.close()
+        self.addCleanup(conn.close)
+        self.assertEqual(hello, MAGIC + b"SERVER")
+        conn.sendall(b"OK " + bytes(range(1, 17)))
+        self.server.wait_for_line("shared via adbcat at 0102030405060708090a0b0c0d0e0f10")
+        return conn
+
+    def read_frame(self, sock):
+        frame_type, client_id, length = FRAME_HEADER.unpack(
+            recv_exact(sock, FRAME_HEADER.size))
+        return frame_type, client_id, recv_exact(sock, length)
+
+    def test_frames_reach_the_adb_server_and_back(self):
+        gateway = self.accept_server()
+        gateway.sendall(FRAME_HEADER.pack(b"FWARD", 7, 5) + b"hello")
+        self.assertEqual(self.read_frame(gateway), (b"FWARD", 7, b"hello"))
+
+    def test_header_may_arrive_in_pieces(self):
+        gateway = self.accept_server()
+        frame = FRAME_HEADER.pack(b"FWARD", 7, 5) + b"hello"
+        for i in range(len(frame)):
+            gateway.sendall(frame[i:i + 1])
+            time.sleep(0.005)
+        echoed = b""
+        while len(echoed) < 5:
+            frame_type, client_id, payload = self.read_frame(gateway)
+            self.assertEqual((frame_type, client_id), (b"FWARD", 7))
+            echoed += payload
+        self.assertEqual(echoed, b"hello")
+
+    def test_close_frame_keeps_the_stream_in_sync(self):
+        gateway = self.accept_server()
+        for client_id in (1, 2, 3):
+            gateway.sendall(FRAME_HEADER.pack(b"FWARD", client_id, 2) + b"hi"
+                            + FRAME_HEADER.pack(b"CLOSE", client_id, 0))
+        gateway.sendall(FRAME_HEADER.pack(b"FWARD", 4, 4) + b"last")
+        frames = []
+        while (b"FWARD", 4, b"last") not in frames:
+            frames.append(self.read_frame(gateway))
+        self.assertTrue(self.server.alive(), self.relay.dump())
+
+    def test_adb_side_close_is_reported_once_and_late_frames_are_dropped(self):
+        gateway = self.accept_server()
+        gateway.sendall(FRAME_HEADER.pack(b"FWARD", 7, 3) + b"BYE")
+        self.assertEqual(self.read_frame(gateway), (b"CLOSE", 7, b""))
+        # frames that were already on their way must not open a new adb connection
+        gateway.sendall(FRAME_HEADER.pack(b"FWARD", 7, 4) + b"late")
+        gateway.sendall(FRAME_HEADER.pack(b"CLOSE", 7, 0))
+        gateway.sendall(FRAME_HEADER.pack(b"FWARD", 8, 4) + b"next")
+        self.assertEqual(self.read_frame(gateway), (b"FWARD", 8, b"next"))
+        self.assertEqual(self.relay.echo.connections_opened, 2 + PROBE_CONNECTIONS)
+
+    def test_absurd_frame_length_is_harmless(self):
+        gateway = self.accept_server()
+        gateway.sendall(FRAME_HEADER.pack(b"FWARD", 7, 1 << 62) + b"payload")
+        self.assertEqual(self.read_frame(gateway), (b"FWARD", 7, b"payload"))
+
+    def test_malformed_frame_stops_the_server(self):
+        gateway = self.accept_server()
+        gateway.sendall(b"NONSENSE" * 4)
+        self.assertNotEqual(self.server.wait_for_exit(), 0)
+        self.assertIn("malformed frame", self.server.output())
+
+    def test_gateway_disconnect_stops_the_server(self):
+        gateway = self.accept_server()
+        gateway.close()
+        self.assertNotEqual(self.server.wait_for_exit(), 0)
+        self.assertIn("Lost the connection to the gateway", self.server.output())
+
+    def test_not_a_gateway(self):
+        while True:
+            conn, _ = self.listener.accept()
+            conn.settimeout(IO_TIMEOUT)
+            if conn.recv(14):
+                break
+            conn.close()
+        self.addCleanup(conn.close)
+        conn.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+        self.assertNotEqual(self.server.wait_for_exit(), 0)
+        self.assertIn("Unexpected response from the gateway", self.server.output())
 
 
 class TlsRelayTests(RelayTestCase):
@@ -501,7 +863,6 @@ class TlsRelayTests(RelayTestCase):
                              self.relay.dump())
         self.assert_all_alive()
 
-    @unittest.expectedFailure  # issue #12: the server exits after a client disconnects
     def test_sequential_connections_over_tls(self):
         self.relay.start()
         for i in range(10):
@@ -526,6 +887,34 @@ class TlsRelayTests(RelayTestCase):
                 remaining -= len(chunk)
             sender.join(IO_TIMEOUT)
         self.assertEqual(received.hexdigest(), hashlib.sha256(payload).hexdigest())
+        self.assert_all_alive()
+
+    def test_certificate_for_another_name_is_refused(self):
+        # The test certificate is valid for "localhost" only.
+        self.relay.gateway_host = "127.0.0.1"
+        self.relay.start_gateway()
+        self.relay.start_echo()
+        server = self.relay.spawn_server()
+        self.assertNotEqual(server.wait_for_exit(), 0)
+        self.assertRegex(server.output(), r"(?i)certificate verify failed")
+
+    def test_untrusted_certificate_is_refused(self):
+        self.relay.env["SSL_CERT_FILE"] = os.devnull
+        self.relay.env["SSL_CERT_DIR"] = self.tls_dir
+        self.relay.start_gateway()
+        self.relay.start_echo()
+        server = self.relay.spawn_server()
+        self.assertNotEqual(server.wait_for_exit(), 0)
+        self.assertRegex(server.output(), r"(?i)certificate verify failed")
+
+    def test_cleartext_peer_is_refused_by_a_tls_gateway(self):
+        self.relay.start_gateway()
+        with self.relay.connect_gateway_raw() as sock:
+            sock.sendall(MAGIC + b"SERVER")
+            try:
+                self.assertEqual(sock.recv(100).find(b"OK "), -1)
+            except ConnectionError:
+                pass
         self.assert_all_alive()
 
 
