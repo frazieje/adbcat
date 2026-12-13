@@ -1,6 +1,8 @@
 services:
   adbcat:
     build: .
+    # Let's Encrypt keys are readable by root only
+    user: root
     logging:
       driver: "json-file"
       options:
