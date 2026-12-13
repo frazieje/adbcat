@@ -24,10 +24,4 @@ target_include_directories(${PROJECT_NAME} PRIVATE ${LIBEVENT_INCLUDE_DIRS} ${CM
 target_link_directories(${PROJECT_NAME} PRIVATE ${LIBEVENT_LIBRARY_DIRS})
 target_compile_options(${PROJECT_NAME} PRIVATE -Wall -Wextra)
 
-if (LINUX)
-    # arc4random lives in libbsd on older glibc
-    set(ADDL_LIBS "bsd")
-else()
-    set(ADDL_LIBS "")
-endif()
-target_link_libraries(${PROJECT_NAME} PRIVATE ${LIBEVENT_LIBRARIES} ${ADDL_LIBS} OpenSSL::SSL OpenSSL::Crypto)
+target_link_libraries(${PROJECT_NAME} PRIVATE ${LIBEVENT_LIBRARIES} OpenSSL::SSL OpenSSL::Crypto)

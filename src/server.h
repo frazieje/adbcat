@@ -6,6 +6,8 @@
 typedef struct server_config_t {
     /* the port of the local adb server to share */
     int adb_server_port;
+    /* the name the gateway's certificate has to be valid for */
+    const char *gateway_host;
     struct sockaddr *gateway_addr;
     socklen_t gateway_addr_len;
     /* talk to the gateway in cleartext instead of TLS */

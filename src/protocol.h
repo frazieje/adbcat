@@ -23,7 +23,11 @@
  *   "FWARD"  payload bytes to or from the given client
  *   "CLOSE"  the given client's connection has ended; LENGTH is 0
  *
- * CLIENT_ID and LENGTH are sent in the sender's native byte order.
+ * CLIENT_ID and LENGTH are unsigned little-endian integers.
+ *
+ * Client ids are chosen by the gateway and are never reused within the lifetime of a gateway process. The
+ * gateway sends exactly one CLOSE for every client id it has used with a server, including when the close was
+ * requested by the server; after it, no more frames carry that id.
  */
 
 #define SESSION_KEY_SIZE 16
@@ -87,9 +91,10 @@ enum connection_role protocol_parse_hello_role(const unsigned char *hello);
 int protocol_hello_has_magic(const unsigned char *hello);
 
 /**
- * @param type FRAME_TYPE_SIZE bytes
- * @return 1 and sets `out` if the type is recognised, 0 otherwise
+ * Reads a frame header. `in` holds FRAME_HEADER_SIZE bytes.
+ *
+ * @return 1 and sets `out` if the header is well formed, 0 otherwise
  */
-int protocol_parse_frame_type(const char *type, enum frame_type *out);
+int protocol_parse_frame_header(const unsigned char *in, frame_header_t *out);
 
 #endif //ADBCAT_PROTOCOL_H

@@ -1,12 +1,10 @@
 #include "client.h"
-#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <netinet/in.h>
 #include <event2/buffer.h>
 #include <event2/bufferevent.h>
-#include <event2/bufferevent_ssl.h>
 #include <event2/event.h>
 #include <event2/listener.h>
 #include <openssl/ssl.h>
@@ -16,117 +14,144 @@
 #include "tls.h"
 #include "utils.h"
 
-#define LISTEN_BACKLOG 8192
+#define LISTEN_BACKLOG 128
+/* How long the surviving end of a tunnel may take to accept the data still queued for it. */
+#define FLUSH_TIMEOUT_SECONDS 10
 
 /*
- * Every local adb connection is paired with its own connection to the gateway. A tunnel end is one of the two
- * connections of such a pair; bytes read from one end are written to the other.
+ * Every local adb connection is paired with its own connection to the gateway; bytes read from one are
+ * written to the other. When one of the two closes, the other is closed as soon as it has been sent
+ * everything that was read before. A closed end is NULL.
  */
-typedef struct tunnel_end_t {
-    struct tunnel_end_t *peer;
-    struct bufferevent *bev;
-    /* The session to announce once connected. Empty for the local end, which has no handshake. */
-    unsigned char session_key[SESSION_KEY_SIZE];
-} tunnel_end_t;
+typedef struct tunnel_t {
+    struct bufferevent *local_bev;
+    struct bufferevent *gateway_bev;
+    int gateway_connected;
+    int received_from_gateway;
+} tunnel_t;
 
-typedef struct client_settings_t {
+static struct {
+    const char *gateway_host;
     struct sockaddr *gateway_addr;
     socklen_t gateway_addr_len;
     unsigned char session_key[SESSION_KEY_SIZE];
     /* NULL when talking to the gateway in cleartext */
     SSL_CTX *ssl_ctx;
-} client_settings_t;
+} client;
 
-static client_settings_t client_settings;
+static struct bufferevent *other_end(const tunnel_t *tunnel, const struct bufferevent *bev) {
+    return bev == tunnel->local_bev ? tunnel->gateway_bev : tunnel->local_bev;
+}
 
-static void drained_writecb(struct bufferevent *bev, void *ctx);
-
-static void eventcb(struct bufferevent *bev, short what, void *ctx);
+static void free_end(tunnel_t *tunnel, struct bufferevent *bev) {
+    if (bev == tunnel->gateway_bev) {
+        tls_bufferevent_free(bev);
+        tunnel->gateway_bev = NULL;
+    } else {
+        bufferevent_free(bev);
+        tunnel->local_bev = NULL;
+    }
+}
 
 /* Moves everything read on one end of a tunnel to the other end. */
-static void readcb(struct bufferevent *bev, void *ctx) {
-    tunnel_end_t *end = ctx;
-    struct bufferevent *peer_bev = end->peer->bev;
-    struct evbuffer *src = bufferevent_get_input(bev);
-    struct evbuffer *dst = bufferevent_get_output(peer_bev);
+static void forward(tunnel_t *tunnel, struct bufferevent *from) {
+    struct bufferevent *to = other_end(tunnel, from);
+    struct evbuffer *src = bufferevent_get_input(from);
+    if (to == NULL) {
+        evbuffer_drain(src, evbuffer_get_length(src));
+        return;
+    }
 
+    struct evbuffer *dst = bufferevent_get_output(to);
     evbuffer_add_buffer(dst, src);
-
     if (evbuffer_get_length(dst) >= MAX_OUTPUT_BUFFER_SIZE) {
-        /* The peer is not keeping up: stop reading until it has written out part of its backlog. */
-        bufferevent_setcb(peer_bev, readcb, drained_writecb, eventcb, end->peer);
-        bufferevent_setwatermark(peer_bev, EV_WRITE, MAX_OUTPUT_BUFFER_SIZE / 2, MAX_OUTPUT_BUFFER_SIZE);
-        bufferevent_disable(bev, EV_READ);
+        /* The other end is not keeping up: stop reading until it has written out part of its backlog. */
+        bufferevent_setwatermark(to, EV_WRITE, MAX_OUTPUT_BUFFER_SIZE / 2, 0);
+        bufferevent_disable(from, EV_READ);
     }
-}
-
-/* Installed while this end's full output buffer is holding up its peer. */
-static void drained_writecb(struct bufferevent *bev, void *ctx) {
-    tunnel_end_t *end = ctx;
-    bufferevent_setcb(bev, readcb, NULL, eventcb, end);
-    bufferevent_setwatermark(bev, EV_WRITE, 0, 0);
-    bufferevent_enable(end->peer->bev, EV_READ);
-}
-
-/* Installed on the surviving end of a tunnel: releases it once its remaining output is written. */
-static void close_on_finished_writecb(struct bufferevent *bev, void *ctx) {
-    tunnel_end_t *end = ctx;
-    if (evbuffer_get_length(bufferevent_get_output(bev)) == 0) {
-        bufferevent_free(bev);
-        free(end);
-    }
-}
-
-static void send_hello(tunnel_end_t *gateway_end) {
-    unsigned char hello[CLIENT_HELLO_SIZE];
-    protocol_write_client_hello(hello, gateway_end->session_key);
-    evbuffer_prepend(bufferevent_get_output(gateway_end->bev), hello, CLIENT_HELLO_SIZE);
 }
 
 /* Closes one end of a tunnel and, once it has nothing left to write, the other. */
-static void close_tunnel_from(tunnel_end_t *end) {
-    // FIXME(#14): when the peer outlives this end it is left pointing at freed memory
-    tunnel_end_t *peer = end->peer;
-    /* Flush all pending data */
-    readcb(end->bev, end);
-    if (evbuffer_get_length(bufferevent_get_output(peer->bev))) {
-        bufferevent_setcb(peer->bev, NULL, close_on_finished_writecb, eventcb, peer);
-        bufferevent_disable(peer->bev, EV_READ);
-    } else {
-        bufferevent_free(peer->bev);
-        free(peer);
+static void close_end(tunnel_t *tunnel, struct bufferevent *bev) {
+    struct bufferevent *other = other_end(tunnel, bev);
+    if (other != NULL) {
+        forward(tunnel, bev);
     }
-    bufferevent_free(end->bev);
-    free(end);
+    free_end(tunnel, bev);
+
+    if (other != NULL && evbuffer_get_length(bufferevent_get_output(other)) > 0) {
+        /* writecb or eventcb finishes the job */
+        const struct timeval flush_timeout = { FLUSH_TIMEOUT_SECONDS, 0 };
+        bufferevent_disable(other, EV_READ);
+        bufferevent_setwatermark(other, EV_WRITE, 0, 0);
+        bufferevent_set_timeouts(other, NULL, &flush_timeout);
+        return;
+    }
+    if (other != NULL) {
+        free_end(tunnel, other);
+    }
+    free(tunnel);
+}
+
+static void readcb(struct bufferevent *bev, void *ctx) {
+    tunnel_t *tunnel = ctx;
+    if (bev == tunnel->gateway_bev) {
+        tunnel->received_from_gateway = 1;
+    }
+    forward(tunnel, bev);
+}
+
+static void writecb(struct bufferevent *bev, void *ctx) {
+    tunnel_t *tunnel = ctx;
+    struct bufferevent *other = other_end(tunnel, bev);
+    const size_t pending = evbuffer_get_length(bufferevent_get_output(bev));
+
+    if (other == NULL) {
+        if (pending == 0) {
+            close_end(tunnel, bev);
+        }
+        return;
+    }
+    if (pending <= MAX_OUTPUT_BUFFER_SIZE / 2) {
+        /* caught up: let the other end read again in case it was paused */
+        bufferevent_setwatermark(bev, EV_WRITE, 0, 0);
+        bufferevent_enable(other, EV_READ);
+    }
+}
+
+static void report_gateway_close(const tunnel_t *tunnel, struct bufferevent *bev, short what) {
+    char reason[256];
+    if (what & BEV_EVENT_ERROR) {
+        tls_describe_error(bev, reason, sizeof(reason));
+        if (!tunnel->gateway_connected) {
+            fprintf(stderr, "Could not connect to the gateway: %s\n", reason);
+        } else {
+            log_verbose("gateway connection error: %s\n", reason);
+        }
+    } else if (!tunnel->received_from_gateway && tunnel->local_bev != NULL) {
+        fprintf(stderr, "The gateway closed the connection without an answer. "
+                        "Check the session key and that the sharing side is still running.\n");
+    }
 }
 
 static void eventcb(struct bufferevent *bev, short what, void *ctx) {
-    tunnel_end_t *end = ctx;
+    tunnel_t *tunnel = ctx;
+    const int is_gateway = bev == tunnel->gateway_bev;
 
-    if ((what & BEV_EVENT_CONNECTED) && !session_key_is_empty(end->session_key)) {
-        send_hello(end);
+    if ((what & BEV_EVENT_CONNECTED) && is_gateway) {
+        /* adb data may already be queued; the hello has to go out ahead of it */
+        unsigned char hello[CLIENT_HELLO_SIZE];
+        protocol_write_client_hello(hello, client.session_key);
+        evbuffer_prepend(bufferevent_get_output(bev), hello, CLIENT_HELLO_SIZE);
+        tunnel->gateway_connected = 1;
     }
 
-    if (what & (BEV_EVENT_EOF | BEV_EVENT_ERROR)) {
-        if (what & BEV_EVENT_ERROR) {
-            tls_log_error(bev, "gateway");
-            if (errno)
-                perror("connection error");
+    if (what & (BEV_EVENT_EOF | BEV_EVENT_ERROR | BEV_EVENT_TIMEOUT)) {
+        if (is_gateway) {
+            report_gateway_close(tunnel, bev, what);
         }
-        close_tunnel_from(end);
+        close_end(tunnel, bev);
     }
-}
-
-static tunnel_end_t *tunnel_end_new(struct bufferevent *bev, const unsigned char *session_key) {
-    tunnel_end_t *end = malloc(sizeof(tunnel_end_t));
-    end->peer = NULL;
-    end->bev = bev;
-    if (session_key != NULL) {
-        memcpy(end->session_key, session_key, SESSION_KEY_SIZE);
-    } else {
-        session_key_clear(end->session_key);
-    }
-    return end;
 }
 
 /* A local adb client connected: open a gateway connection for it and tie the two together. */
@@ -141,86 +166,112 @@ static void accept_conn_cb(
     (void) socklen;
     (void) ctx;
     struct event_base *base = evconnlistener_get_base(listener);
-    const int options = BEV_OPT_CLOSE_ON_FREE | BEV_OPT_DEFER_CALLBACKS;
 
-    struct bufferevent *local_bev = bufferevent_socket_new(base, fd, options);
-
-    struct bufferevent *gateway_bev = tls_bufferevent_new(
-        base, -1, client_settings.ssl_ctx, BUFFEREVENT_SSL_CONNECTING, options);
-    if (!gateway_bev) {
+    tunnel_t *tunnel = calloc(1, sizeof(tunnel_t));
+    if (tunnel == NULL) {
+        evutil_closesocket(fd);
+        return;
+    }
+    tunnel->local_bev = bufferevent_socket_new(base, fd, BEV_OPT_CLOSE_ON_FREE | BEV_OPT_DEFER_CALLBACKS);
+    if (tunnel->local_bev == NULL) {
+        evutil_closesocket(fd);
+        free(tunnel);
+        return;
+    }
+    tunnel->gateway_bev = tls_bufferevent_connect(base, client.ssl_ctx, client.gateway_host);
+    if (tunnel->gateway_bev == NULL) {
+        bufferevent_free(tunnel->local_bev);
+        free(tunnel);
         return;
     }
 
-    if (bufferevent_socket_connect(gateway_bev, client_settings.gateway_addr,
-                                   (int) client_settings.gateway_addr_len) < 0) {
-        perror("bufferevent_socket_connect");
-        bufferevent_free(gateway_bev);
-        bufferevent_free(local_bev);
-        return;
+    bufferevent_setcb(tunnel->local_bev, readcb, writecb, eventcb, tunnel);
+    bufferevent_setcb(tunnel->gateway_bev, readcb, writecb, eventcb, tunnel);
+    bufferevent_setwatermark(tunnel->local_bev, EV_READ, 0, MAX_INPUT_BUFFER_SIZE);
+    bufferevent_setwatermark(tunnel->gateway_bev, EV_READ, 0, MAX_INPUT_BUFFER_SIZE);
+    bufferevent_enable(tunnel->local_bev, EV_READ | EV_WRITE);
+    bufferevent_enable(tunnel->gateway_bev, EV_READ | EV_WRITE);
+
+    if (bufferevent_socket_connect(tunnel->gateway_bev, client.gateway_addr, (int) client.gateway_addr_len) < 0) {
+        fprintf(stderr, "Could not connect to the gateway\n");
+        bufferevent_free(tunnel->gateway_bev);
+        bufferevent_free(tunnel->local_bev);
+        free(tunnel);
     }
-
-    tunnel_end_t *local_end = tunnel_end_new(local_bev, NULL);
-    tunnel_end_t *gateway_end = tunnel_end_new(gateway_bev, client_settings.session_key);
-    local_end->peer = gateway_end;
-    gateway_end->peer = local_end;
-
-    bufferevent_setcb(local_bev, readcb, NULL, eventcb, local_end);
-    bufferevent_setcb(gateway_bev, readcb, NULL, eventcb, gateway_end);
-
-    bufferevent_enable(local_bev, EV_READ | EV_WRITE);
-    bufferevent_enable(gateway_bev, EV_READ | EV_WRITE);
 }
 
 static void accept_error_cb(struct evconnlistener *listener, void *ctx) {
+    (void) listener;
     (void) ctx;
-    struct event_base *base = evconnlistener_get_base(listener);
-    int err = EVUTIL_SOCKET_ERROR();
-    fprintf(stderr, "Got an error %d (%s) on the listener. "
-            "Shutting down.\n", err, evutil_socket_error_to_string(err));
+    const int err = EVUTIL_SOCKET_ERROR();
+    fprintf(stderr, "Got an error %d (%s) on the listener.\n", err, evutil_socket_error_to_string(err));
+}
 
-    event_base_loopexit(base, NULL);
+/*
+ * Whoever can connect to the listener is talking to the remote adb server, so it is only ever bound to the
+ * loopback interface.
+ */
+static struct evconnlistener *listen_on_loopback(struct event_base *base, int family, int port) {
+    struct sockaddr_storage storage;
+    int address_size;
+    memset(&storage, 0, sizeof(storage));
+    if (family == AF_INET6) {
+        struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *) &storage;
+        sin6->sin6_family = AF_INET6;
+        sin6->sin6_addr = in6addr_loopback;
+        sin6->sin6_port = htons(port);
+        address_size = sizeof(*sin6);
+    } else {
+        struct sockaddr_in *sin = (struct sockaddr_in *) &storage;
+        sin->sin_family = AF_INET;
+        sin->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sin->sin_port = htons(port);
+        address_size = sizeof(*sin);
+    }
+
+    struct evconnlistener *listener = evconnlistener_new_bind(
+        base, accept_conn_cb, NULL, LEV_OPT_CLOSE_ON_FREE | LEV_OPT_REUSEABLE, LISTEN_BACKLOG,
+        (struct sockaddr *) &storage, address_size);
+    if (listener == NULL) {
+        return NULL;
+    }
+    evconnlistener_set_error_cb(listener, accept_error_cb);
+
+    char addr_str[ADDRESS_STRING_SIZE];
+    address_to_str((struct sockaddr *) &storage, address_size, addr_str, sizeof(addr_str));
+    printf("Listening on %s\n", addr_str);
+    return listener;
 }
 
 int start_client(const client_config_t *config) {
     printf("Running in client mode\n");
-    struct evconnlistener *listener;
-    struct sockaddr_in6 sin;
-    struct event_base *base;
 
-    client_settings.gateway_addr = config->gateway_addr;
-    client_settings.gateway_addr_len = config->gateway_addr_len;
-    memcpy(client_settings.session_key, config->session_key, SESSION_KEY_SIZE);
+    client.gateway_host = config->gateway_host;
+    client.gateway_addr = config->gateway_addr;
+    client.gateway_addr_len = config->gateway_addr_len;
+    memcpy(client.session_key, config->session_key, SESSION_KEY_SIZE);
 
     if (!config->enable_cleartext) {
-        client_settings.ssl_ctx = tls_create_connect_context();
-        if (!client_settings.ssl_ctx)
+        client.ssl_ctx = tls_create_connect_context();
+        if (!client.ssl_ctx) {
+            fprintf(stderr, "Could not create TLS context\n");
             return 1;
+        }
     }
 
-    base = event_base_new();
+    struct event_base *base = event_base_new();
     if (!base) {
         fprintf(stderr, "Couldn't open event base\n");
         return 1;
     }
 
-    memset(&sin, 0, sizeof(sin));
-    sin.sin6_family = AF_INET6;
-    /* Listen on the given port, on :: */
-    sin.sin6_port = htons(config->local_port);
-
-    listener = evconnlistener_new_bind(base, accept_conn_cb, NULL,
-                                       LEV_OPT_CLOSE_ON_FREE | LEV_OPT_REUSEABLE, LISTEN_BACKLOG,
-                                       (struct sockaddr *) &sin, sizeof(sin));
-    if (!listener) {
-        perror("Couldn't create listener");
+    if (listen_on_loopback(base, AF_INET, config->local_port) == NULL) {
+        fprintf(stderr, "Couldn't listen on 127.0.0.1:%d: %s\n",
+                config->local_port, evutil_socket_error_to_string(EVUTIL_SOCKET_ERROR()));
         return 1;
     }
+    /* IPv6 may be unavailable, and IPv4 loopback is what adb uses */
+    listen_on_loopback(base, AF_INET6, config->local_port);
 
-    char addr_str[ADDRESS_STRING_SIZE];
-    address_to_str((struct sockaddr *) &sin, sizeof(sin), addr_str, ADDRESS_STRING_SIZE);
-
-    printf("Listening on %s\n", addr_str);
-    evconnlistener_set_error_cb(listener, accept_error_cb);
-
-    return event_base_dispatch(base);
+    return event_base_dispatch(base) == 0 ? 0 : 1;
 }

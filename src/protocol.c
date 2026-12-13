@@ -32,11 +32,39 @@ void protocol_write_session_response(unsigned char *out, const unsigned char *se
     memcpy(&out[SESSION_OK_RESPONSE_SIZE], session_key, SESSION_KEY_SIZE);
 }
 
+static void write_le(unsigned char *out, uint64_t value, size_t size) {
+    for (size_t i = 0; i < size; i++) {
+        out[i] = (unsigned char) (value >> (8 * i));
+    }
+}
+
+static uint64_t read_le(const unsigned char *in, size_t size) {
+    uint64_t value = 0;
+    for (size_t i = 0; i < size; i++) {
+        value |= (uint64_t) in[i] << (8 * i);
+    }
+    return value;
+}
+
 void protocol_write_frame_header(unsigned char *out, const frame_header_t *header) {
     const char *type = header->type == frame_close ? FRAME_TYPE_CLOSE : FRAME_TYPE_FORWARD;
     memcpy(out, type, FRAME_TYPE_SIZE);
-    memcpy(&out[FRAME_TYPE_SIZE], &header->client_id, FRAME_CLIENT_ID_SIZE);
-    memcpy(&out[FRAME_TYPE_SIZE + FRAME_CLIENT_ID_SIZE], &header->length, FRAME_LENGTH_SIZE);
+    write_le(&out[FRAME_TYPE_SIZE], header->client_id, FRAME_CLIENT_ID_SIZE);
+    write_le(&out[FRAME_TYPE_SIZE + FRAME_CLIENT_ID_SIZE], header->length, FRAME_LENGTH_SIZE);
+}
+
+int protocol_parse_frame_header(const unsigned char *in, frame_header_t *out) {
+    if (memcmp(in, FRAME_TYPE_CLOSE, FRAME_TYPE_SIZE) == 0) {
+        out->type = frame_close;
+    } else if (memcmp(in, FRAME_TYPE_FORWARD, FRAME_TYPE_SIZE) == 0) {
+        out->type = frame_forward;
+    } else {
+        return 0;
+    }
+    out->client_id = (uint32_t) read_le(&in[FRAME_TYPE_SIZE], FRAME_CLIENT_ID_SIZE);
+    out->length = read_le(&in[FRAME_TYPE_SIZE + FRAME_CLIENT_ID_SIZE], FRAME_LENGTH_SIZE);
+    /* a close frame carries no payload */
+    return out->type != frame_close || out->length == 0;
 }
 
 int protocol_hello_has_magic(const unsigned char *hello) {
@@ -52,16 +80,4 @@ enum connection_role protocol_parse_hello_role(const unsigned char *hello) {
         return role_server;
     }
     return role_unknown;
-}
-
-int protocol_parse_frame_type(const char *type, enum frame_type *out) {
-    if (memcmp(type, FRAME_TYPE_CLOSE, FRAME_TYPE_SIZE) == 0) {
-        *out = frame_close;
-        return 1;
-    }
-    if (memcmp(type, FRAME_TYPE_FORWARD, FRAME_TYPE_SIZE) == 0) {
-        *out = frame_forward;
-        return 1;
-    }
-    return 0;
 }

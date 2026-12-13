@@ -1,70 +1,106 @@
 #ifndef ADBCAT_GATEWAY_SESSIONS_H
 #define ADBCAT_GATEWAY_SESSIONS_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include <event2/bufferevent.h>
+#include <event2/event.h>
 #include "protocol.h"
 #include "utils.h"
 
 /*
- * The gateway's view of who is connected: for every session key at most one server connection and a list of
- * client connections.
+ * The gateway's view of who is connected. A session is created when a server connects and lives exactly as
+ * long as that server's connection; clients join an existing session by its key.
  */
 
+#define MAX_CLIENTS_PER_SESSION 256
+
 enum gateway_connection_state {
-    connection_active,
-    /* The gateway is dropping the connection because of a protocol or relay error. */
-    connection_closing_after_error,
-    /* The other end of the relay asked for this connection to be closed. */
-    connection_closing_by_peer
+    /* waiting for the hello; not part of a session yet */
+    connection_handshaking,
+    /* part of a session, relaying data */
+    connection_relaying,
+    /* no longer part of a session; waiting for queued output to be written */
+    connection_flushing,
+    /* everything is written and our end is shut down; waiting for the peer to close */
+    connection_lingering
 };
 
-/* The frame a connection is currently relaying to its peer. */
-typedef struct gateway_relay_progress_t {
-    int in_progress;
-    frame_header_t header;
-    /* Whether the frame header still has to be generated for the peer (data arriving from a client is raw). */
-    int needs_header;
-    uint64_t bytes_sent;
-} gateway_relay_progress_t;
+struct gateway_session_t;
 
 typedef struct gateway_connection_t {
     struct bufferevent *bev;
+    /* Fires when the connection has taken too long to finish its handshake or to close. */
+    struct event *deadline;
     char addr_str[ADDRESS_STRING_SIZE];
-    unsigned char session_key[SESSION_KEY_SIZE];
     enum connection_role role;
     enum gateway_connection_state state;
-    gateway_relay_progress_t relay;
-    /* Links between the clients of one session. */
+    /* The session this connection is part of. Set exactly while state is connection_relaying. */
+    struct gateway_session_t *session;
+
+    /* Clients only: the id the client is known by in frames exchanged with its server. */
+    uint32_t client_id;
+    /* Clients only: links between the clients of one session. */
     struct gateway_connection_t *prev;
     struct gateway_connection_t *next;
+
+    /* Servers only: the forward frame whose payload is currently being received. */
+    int frame_in_progress;
+    uint32_t frame_client_id;
+    uint64_t frame_bytes_remaining;
+
+    /* Set while reading from the connections that send to this one is paused because its output is backed up. */
+    int senders_paused;
 } gateway_connection_t;
 
-void gateway_sessions_init(void);
+typedef struct gateway_session_t {
+    unsigned char key[SESSION_KEY_SIZE];
+    gateway_connection_t *server;
+    gateway_connection_t *clients;
+    size_t client_count;
+} gateway_session_t;
+
+/** @return 1 on success, 0 on failure */
+int gateway_sessions_init(void);
 
 /**
- * Registers a connection under its session key according to its role.
+ * Creates a session with a fresh random key for the given server connection and makes the connection part
+ * of it.
  *
- * @return 1 if the connection was added, 0 if it was already registered
+ * @return NULL on failure
  */
-int gateway_sessions_add(gateway_connection_t *conn);
+gateway_session_t *gateway_session_open(gateway_connection_t *server);
 
 /**
- * @return 1 if the connection was registered and has been removed, 0 otherwise
+ * Ends a session. All of its clients must have been removed already. The server connection is no longer
+ * part of a session afterwards.
  */
-int gateway_sessions_remove(gateway_connection_t *conn);
+void gateway_session_close(gateway_session_t *session);
 
-/** The id a client is known by in frames exchanged with its server. */
-uint32_t gateway_client_id(const gateway_connection_t *client);
+/** @return NULL if there is no session with this key */
+gateway_session_t *gateway_session_find(const unsigned char *session_key);
 
-gateway_connection_t *gateway_sessions_find_server(const unsigned char *session_key);
+/**
+ * Makes a client connection part of a session and assigns its client id.
+ *
+ * @return 1 on success, 0 if the session has no room for another client
+ */
+int gateway_session_add_client(gateway_session_t *session, gateway_connection_t *client);
 
-gateway_connection_t *gateway_sessions_find_client(const unsigned char *session_key, uint32_t client_id);
+/** Takes a client out of its session. */
+void gateway_session_remove_client(gateway_connection_t *client);
 
-/** Resumes reading from the clients that were paused while `server`'s output buffer was full. */
-void gateway_sessions_resume_clients_of(const gateway_connection_t *server);
+/** @return NULL if the session has no client with this id */
+gateway_connection_t *gateway_session_find_client(const gateway_session_t *session, uint32_t client_id);
 
-/** Prints every registered connection to stdout. */
-void gateway_sessions_print(void);
+/**
+ * Writes a short, non-secret name for the session into `label` (SESSION_LABEL_SIZE bytes). Session keys are
+ * credentials and must not end up in logs.
+ */
+#define SESSION_LABEL_SIZE 12
+void gateway_session_label(const gateway_session_t *session, char *label);
+
+/** Logs every session and its connections when verbose output is enabled. */
+void gateway_sessions_log(void);
 
 #endif //ADBCAT_GATEWAY_SESSIONS_H

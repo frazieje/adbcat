@@ -1,7 +1,7 @@
 #ifndef ADBCAT_ADBCAT_H
 #define ADBCAT_ADBCAT_H
 
-#define ADBCAT_VERSION "0.3"
+#define ADBCAT_VERSION "0.4"
 
 #define DEFAULT_GATEWAY_PORT "42821"
 #define DEFAULT_GATEWAY_HOST "adbcat.frazieje.com"
