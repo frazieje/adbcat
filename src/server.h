@@ -1,7 +1,7 @@
 #ifndef ADBCAT_SERVER_H
 #define ADBCAT_SERVER_H
 
-#include <sys/socket.h>
+#include "platform.h"
 
 typedef struct server_config_t {
     /* the port of the local adb server to share */

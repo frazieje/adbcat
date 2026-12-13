@@ -13,7 +13,6 @@ tool and are skipped when it is missing.
 """
 import hashlib
 import os
-import pty
 import re
 import shutil
 import socket
@@ -93,18 +92,30 @@ class Process:
     def __init__(self, args, env=None):
         self.lines = []
         self._cond = threading.Condition()
-        # A pty makes the child's stdout line buffered, so its output shows up
-        # as it is printed instead of when the process exits.
-        master, slave = pty.openpty()
-        self.proc = subprocess.Popen(
-            [ADBCAT_BIN] + args,
-            stdin=subprocess.DEVNULL,
-            stdout=slave,
-            stderr=slave,
-            env=env,
-        )
-        os.close(slave)
-        self._master = master
+        if os.name == "nt":
+            # adbcat does not buffer its output on Windows, a pipe will do
+            self.proc = subprocess.Popen(
+                [ADBCAT_BIN] + args,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                env=env,
+            )
+            self._master = self.proc.stdout.fileno()
+        else:
+            # A pty makes the child's stdout line buffered, so its output shows
+            # up as it is printed instead of when the process exits.
+            import pty
+            master, slave = pty.openpty()
+            self.proc = subprocess.Popen(
+                [ADBCAT_BIN] + args,
+                stdin=subprocess.DEVNULL,
+                stdout=slave,
+                stderr=slave,
+                env=env,
+            )
+            os.close(slave)
+            self._master = master
         self._reader = threading.Thread(target=self._read, daemon=True)
         self._reader.start()
 
@@ -168,7 +179,10 @@ class Process:
                 self.proc.wait()
         self._reader.join(timeout=2)
         try:
-            os.close(self._master)
+            if self.proc.stdout is not None:
+                self.proc.stdout.close()
+            else:
+                os.close(self._master)
         except OSError:
             pass
 

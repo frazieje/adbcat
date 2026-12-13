@@ -1,14 +1,14 @@
 #include <errno.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include <netdb.h>
 #include "adbcat.h"
 #include "client.h"
 #include "gateway.h"
+#include <event2/util.h>
 #include "log.h"
+#include "platform.h"
 #include "protocol.h"
 #include "server.h"
 #include "utils.h"
@@ -174,7 +174,7 @@ static struct addrinfo *resolve_gateway(const options_t *options) {
 
     int ret = getaddrinfo(options->gateway_host, options->gateway_port, &hints, &candidates);
     if (ret != 0) {
-        fprintf(stderr, "Could not resolve gateway host %s: %s\n", options->gateway_host, gai_strerror(ret));
+        fprintf(stderr, "Could not resolve gateway host %s: %s\n", options->gateway_host, evutil_gai_strerror(ret));
         return NULL;
     }
 
@@ -219,12 +219,10 @@ static int run_server(const options_t *options, int local_port, const struct add
 }
 
 int main(int argc, char **argv) {
-    /* the session key and the listening address must show up promptly even when output is piped */
-    setvbuf(stdout, NULL, _IOLBF, 0);
-    /* a peer that resets its connection must not be able to kill the process */
-#ifdef SIGPIPE
-    signal(SIGPIPE, SIG_IGN);
-#endif
+    if (!platform_init()) {
+        fprintf(stderr, "Could not initialise networking\n");
+        return 1;
+    }
 
     printf("Starting adbcat v" ADBCAT_VERSION "\n");
 

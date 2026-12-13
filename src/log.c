@@ -1,6 +1,6 @@
-#include "log.h"
-#include <stdarg.h>
 #include <stdio.h>
+#include <stdarg.h>
+#include "log.h"
 
 static int verbose_enabled = 0;
 

@@ -1,10 +1,10 @@
 #include "tls.h"
 #include <stdio.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <event2/util.h>
 #include <openssl/err.h>
 #include <openssl/x509v3.h>
+#include "platform.h"
 
 #define BUFFEREVENT_OPTIONS (BEV_OPT_CLOSE_ON_FREE | BEV_OPT_DEFER_CALLBACKS)
 
@@ -31,6 +31,15 @@ SSL_CTX *tls_create_connect_context(void) {
         SSL_CTX_free(ssl_ctx);
         return NULL;
     }
+#if defined(_WIN32) && OPENSSL_VERSION_NUMBER >= 0x30200000L
+    /*
+     * OpenSSL's default paths point into the directory tree it was built for, which does not exist on a
+     * user's machine. The certificates Windows itself trusts are what a user expects to count.
+     */
+    if (SSL_CTX_load_verify_store(ssl_ctx, "org.openssl.winstore://") != 1) {
+        ERR_clear_error();
+    }
+#endif
 
     return ssl_ctx;
 }
@@ -173,8 +182,8 @@ void tls_bufferevent_shutdown_write(struct bufferevent *bev) {
         ERR_clear_error();
     }
     evutil_socket_t fd = bufferevent_getfd(bev);
-    if (fd != EVUTIL_INVALID_SOCKET) {
-        shutdown(fd, SHUT_WR);
+    if (fd != NO_SOCKET) {
+        shutdown(fd, SOCKET_SHUTDOWN_WRITE);
     }
 }
 

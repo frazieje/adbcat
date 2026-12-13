@@ -1,7 +1,7 @@
 #ifndef ADBCAT_CLIENT_H
 #define ADBCAT_CLIENT_H
 
-#include <sys/socket.h>
+#include "platform.h"
 
 typedef struct client_config_t {
     /* the local port adb commands are accepted on */

@@ -4,17 +4,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include <netinet/in.h>
-#include <sys/resource.h>
-#include <sys/socket.h>
 #include <event2/buffer.h>
 #include <event2/bufferevent.h>
 #include <event2/event.h>
 #include <event2/listener.h>
+#include <event2/util.h>
 #include <openssl/ssl.h>
 #include "adbcat.h"
 #include "gateway_sessions.h"
 #include "log.h"
+#include "platform.h"
 #include "protocol.h"
 #include "tls.h"
 #include "utils.h"
@@ -554,30 +553,57 @@ static int setup_tls(const gateway_config_t *config) {
 
 /* Every connection needs a descriptor: use as many as the system allows and never accept more than that. */
 static void setup_connection_limit(void) {
-    struct rlimit limit;
-    if (getrlimit(RLIMIT_NOFILE, &limit) != 0) {
+    const size_t descriptor_limit = platform_raise_descriptor_limit();
+    if (descriptor_limit == 0) {
         return;
     }
-    if (limit.rlim_cur < limit.rlim_max) {
-        limit.rlim_cur = limit.rlim_max;
-        setrlimit(RLIMIT_NOFILE, &limit);
-        if (getrlimit(RLIMIT_NOFILE, &limit) != 0) {
-            return;
-        }
-    }
-    if (limit.rlim_cur == RLIM_INFINITY || limit.rlim_cur > MAX_CONNECTIONS_CEILING + RESERVED_DESCRIPTORS) {
+    if (descriptor_limit == PLATFORM_NO_DESCRIPTOR_LIMIT
+        || descriptor_limit > MAX_CONNECTIONS_CEILING + RESERVED_DESCRIPTORS) {
         max_connections = MAX_CONNECTIONS_CEILING;
-    } else if (limit.rlim_cur > RESERVED_DESCRIPTORS) {
-        max_connections = (size_t) limit.rlim_cur - RESERVED_DESCRIPTORS;
+    } else if (descriptor_limit > RESERVED_DESCRIPTORS) {
+        max_connections = descriptor_limit - RESERVED_DESCRIPTORS;
     } else {
         max_connections = 1;
     }
 }
 
+/*
+ * Listens on every address of the machine, IPv4 and IPv6, with one socket. Whether an IPv6 socket also
+ * takes IPv4 connections by default differs between systems (Windows: no), so ask for it.
+ */
+static struct evconnlistener *listen_on_all_addresses(struct event_base *base, int port, char *addr_str, size_t addr_str_size) {
+    struct sockaddr_in6 sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin6_family = AF_INET6;
+    sin.sin6_port = htons(port);
+    address_to_str((struct sockaddr *) &sin, sizeof(sin), addr_str, addr_str_size);
+
+    evutil_socket_t fd = socket(AF_INET6, SOCK_STREAM, 0);
+    if (fd == NO_SOCKET) {
+        return NULL;
+    }
+    int v6_only = 0;
+    setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (void *) &v6_only, sizeof(v6_only));
+    evutil_make_listen_socket_reuseable(fd);
+    if (evutil_make_socket_nonblocking(fd) != 0
+        || bind(fd, (struct sockaddr *) &sin, sizeof(sin)) != 0) {
+        const int error = EVUTIL_SOCKET_ERROR();
+        evutil_closesocket(fd);
+        EVUTIL_SET_SOCKET_ERROR(error);
+        return NULL;
+    }
+
+    struct evconnlistener *listener = evconnlistener_new(
+        base, accept_conn_cb, NULL, LEV_OPT_CLOSE_ON_FREE, LISTEN_BACKLOG, fd);
+    if (listener == NULL) {
+        evutil_closesocket(fd);
+    }
+    return listener;
+}
+
 int start_gateway(const gateway_config_t *config) {
     printf("Running in gateway mode\n");
     struct evconnlistener *listener;
-    struct sockaddr_in6 sin;
     struct event_base *base;
 
     if (!config->enable_cleartext) {
@@ -599,15 +625,11 @@ int start_gateway(const gateway_config_t *config) {
     }
     setup_connection_limit();
 
-    memset(&sin, 0, sizeof(sin));
-    sin.sin6_family = AF_INET6;
-    /* Listen on the given port, on :: */
-    sin.sin6_port = htons(config->port);
-    listener = evconnlistener_new_bind(base, accept_conn_cb, NULL,
-                                       LEV_OPT_CLOSE_ON_FREE | LEV_OPT_REUSEABLE, LISTEN_BACKLOG,
-                                       (struct sockaddr *) &sin, sizeof(sin));
+    char addr_str[ADDRESS_STRING_SIZE];
+    listener = listen_on_all_addresses(base, config->port, addr_str, sizeof(addr_str));
     if (!listener) {
-        perror("Couldn't create listener");
+        fprintf(stderr, "Couldn't listen on %s: %s\n", addr_str,
+                evutil_socket_error_to_string(EVUTIL_SOCKET_ERROR()));
         return 1;
     }
     resume_accept_timer = evtimer_new(base, resume_accept_cb, listener);
@@ -615,9 +637,6 @@ int start_gateway(const gateway_config_t *config) {
         fprintf(stderr, "Couldn't create timer\n");
         return 1;
     }
-
-    char addr_str[ADDRESS_STRING_SIZE];
-    address_to_str((struct sockaddr *)&sin, sizeof(sin), addr_str, sizeof(addr_str));
 
     printf("Listening on %s\n", addr_str);
     evconnlistener_set_error_cb(listener, accept_error_cb);
