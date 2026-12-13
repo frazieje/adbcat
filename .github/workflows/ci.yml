@@ -25,7 +25,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y cmake pkg-config libevent-dev libssl-dev
+        run: |
+          # third-party package sources on the runner image are sometimes unreachable; ours are not among them
+          sudo apt-get update || true
+          sudo apt-get install -y cmake pkg-config libevent-dev libssl-dev
       - name: Build
         run: cmake -B build ${{ matrix.cmake_args }} -DCMAKE_COMPILE_WARNING_AS_ERROR=ON && cmake --build build
       - name: Test

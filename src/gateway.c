@@ -21,13 +21,15 @@
 
 /* How long a new connection may take to finish the TLS and adbcat handshakes. */
 #define HANDSHAKE_TIMEOUT_SECONDS 10
-/* How long a connection that is being closed may take to accept its remaining output and to hang up. */
+/* How long a connection that is being closed may stall while receiving its remaining output, or take to hang up. */
 #define CLOSE_TIMEOUT_SECONDS 10
 /* How long to stop accepting for after accept() fails, e.g. because the process is out of descriptors. */
 #define ACCEPT_RETRY_SECONDS 1
 /* Descriptors kept back for the listener, stdio, the event loop and files OpenSSL may open. */
 #define RESERVED_DESCRIPTORS 32
 #define DEFAULT_MAX_CONNECTIONS 992
+/* Every connection can hold about 1MB of buffers, so the descriptor limit alone is not a sensible bound. */
+#define MAX_CONNECTIONS_CEILING 8192
 #define LISTEN_BACKLOG 1024
 
 enum handshake_result { handshake_done, handshake_need_more_data, handshake_failed };
@@ -42,14 +44,16 @@ static void close_connection(gateway_connection_t *conn);
 
 /****************** FLOW CONTROL ******************/
 
+static int is_backed_up(const gateway_connection_t *conn) {
+    return evbuffer_get_length(bufferevent_get_output(conn->bev)) >= MAX_OUTPUT_BUFFER_SIZE;
+}
+
 /*
- * Stops reading from `source` once `destination` has more than MAX_OUTPUT_BUFFER_SIZE queued. Reading resumes
- * from writecb when the backlog has been written out, or when the destination goes away.
+ * Stops reading from `source` because `destination` has too much queued. What `source` has already sent stays
+ * in its input buffer, which the read watermark caps. Reading resumes from writecb when the backlog has been
+ * written out, or when the destination goes away.
  */
-static void pause_sender_if_backed_up(gateway_connection_t *source, gateway_connection_t *destination) {
-    if (evbuffer_get_length(bufferevent_get_output(destination->bev)) < MAX_OUTPUT_BUFFER_SIZE) {
-        return;
-    }
+static void pause_sender(gateway_connection_t *source, gateway_connection_t *destination) {
     log_verbose("%s is backed up, pausing %s\n", destination->addr_str, source->addr_str);
     destination->senders_paused = 1;
     bufferevent_setwatermark(destination->bev, EV_WRITE, MAX_OUTPUT_BUFFER_SIZE / 2, 0);
@@ -59,6 +63,8 @@ static void pause_sender_if_backed_up(gateway_connection_t *source, gateway_conn
 static void resume_reading(gateway_connection_t *conn) {
     if (conn->state == connection_relaying) {
         bufferevent_enable(conn->bev, EV_READ);
+        /* input that arrived before the pause is still waiting; run readcb for it from the event loop */
+        bufferevent_trigger(conn->bev, EV_READ, BEV_TRIG_IGNORE_WATERMARKS | BEV_TRIG_DEFER_CALLBACKS);
     }
 }
 
@@ -105,6 +111,7 @@ static void set_deadline(gateway_connection_t *conn, int seconds) {
 /* Everything queued for a closing connection has been written: say goodbye and wait for the peer to hang up. */
 static void begin_lingering(gateway_connection_t *conn) {
     conn->state = connection_lingering;
+    set_deadline(conn, CLOSE_TIMEOUT_SECONDS);
     tls_bufferevent_shutdown_write(conn->bev);
     /*
      * Closing the socket straight away would reset the connection if the peer is still sending, and a reset
@@ -118,10 +125,13 @@ static void begin_closing(gateway_connection_t *conn) {
     if (conn->state == connection_flushing || conn->state == connection_lingering) {
         return;
     }
+    /* it may take as long as it needs to receive what is queued, as long as it keeps receiving */
+    const struct timeval stall_timeout = { CLOSE_TIMEOUT_SECONDS, 0 };
     conn->state = connection_flushing;
     bufferevent_disable(conn->bev, EV_READ);
     bufferevent_setwatermark(conn->bev, EV_WRITE, 0, 0);
-    set_deadline(conn, CLOSE_TIMEOUT_SECONDS);
+    bufferevent_set_timeouts(conn->bev, NULL, &stall_timeout);
+    evtimer_del(conn->deadline);
     if (evbuffer_get_length(bufferevent_get_output(conn->bev)) == 0) {
         begin_lingering(conn);
     }
@@ -294,6 +304,11 @@ static int relay_from_client(gateway_connection_t *client) {
 
     gateway_connection_t *server = client->session->server;
     struct evbuffer *server_output = bufferevent_get_output(server->bev);
+    if (is_backed_up(server)) {
+        pause_sender(client, server);
+        return 1;
+    }
+
     const frame_header_t header = { .type = frame_forward, .client_id = client->client_id, .length = length };
     unsigned char header_bytes[FRAME_HEADER_SIZE];
     protocol_write_frame_header(header_bytes, &header);
@@ -306,7 +321,6 @@ static int relay_from_client(gateway_connection_t *client) {
         return 0;
     }
     log_verbose("relayed %zu bytes from client %" PRIu32 " to server %s\n", length, client->client_id, server->addr_str);
-    pause_sender_if_backed_up(client, server);
     return 1;
 }
 
@@ -370,12 +384,14 @@ static int relay_from_server(gateway_connection_t *server) {
         if (client == NULL) {
             /* the client left while this was on its way */
             evbuffer_drain(input, chunk);
+        } else if (is_backed_up(client)) {
+            pause_sender(server, client);
+            return 1;
         } else if (evbuffer_remove_buffer(input, bufferevent_get_output(client->bev), chunk) != (int) chunk) {
             return 0;
         } else {
             log_verbose("relayed %zu bytes from server %s to client %" PRIu32 "\n",
                         chunk, server->addr_str, client->client_id);
-            pause_sender_if_backed_up(server, client);
         }
 
         server->frame_bytes_remaining -= chunk;
@@ -434,6 +450,9 @@ static void eventcb(struct bufferevent *bev, short events, void *ctx) {
         tls_describe_error(bev, reason, sizeof(reason));
         log_verbose("connection error for %s: %s\n", conn->addr_str, reason);
     }
+    if (events & BEV_EVENT_TIMEOUT) {
+        log_verbose("%s stopped reading, dropping it\n", conn->addr_str);
+    }
     abort_connection(conn);
 }
 
@@ -483,7 +502,9 @@ static void accept_conn_cb(
     log_verbose("new connection from %s\n", conn->addr_str);
 
     bufferevent_setcb(conn->bev, readcb, writecb, eventcb, conn);
+    const struct timeval stall_timeout = { WRITE_STALL_TIMEOUT_SECONDS, 0 };
     bufferevent_setwatermark(conn->bev, EV_READ, 0, MAX_INPUT_BUFFER_SIZE);
+    bufferevent_set_timeouts(conn->bev, NULL, &stall_timeout);
     set_deadline(conn, HANDSHAKE_TIMEOUT_SECONDS);
     bufferevent_enable(conn->bev, EV_READ | EV_WRITE);
 }
@@ -544,8 +565,8 @@ static void setup_connection_limit(void) {
             return;
         }
     }
-    if (limit.rlim_cur == RLIM_INFINITY) {
-        max_connections = SIZE_MAX;
+    if (limit.rlim_cur == RLIM_INFINITY || limit.rlim_cur > MAX_CONNECTIONS_CEILING + RESERVED_DESCRIPTORS) {
+        max_connections = MAX_CONNECTIONS_CEILING;
     } else if (limit.rlim_cur > RESERVED_DESCRIPTORS) {
         max_connections = (size_t) limit.rlim_cur - RESERVED_DESCRIPTORS;
     } else {

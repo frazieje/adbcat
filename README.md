@@ -113,7 +113,7 @@ the first TLS connection. With Homebrew, where OpenSSL is not on the default sea
 libevent uses (`brew deps libevent` names it):
 
 ```shell
-$ cmake -B build -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
+$ cmake -B build -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@4)"
 ```
 
 ## Testing

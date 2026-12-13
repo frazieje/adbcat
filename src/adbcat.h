@@ -16,4 +16,10 @@
 #define MAX_INPUT_BUFFER_SIZE (512*1024)
 #define MAX_OUTPUT_BUFFER_SIZE (512*1024)
 
+/*
+ * How long a connection may go without accepting any of the data queued for it before it is dropped. One
+ * connection that stops reading holds up everything that shares a relay with it, so this cannot be unlimited.
+ */
+#define WRITE_STALL_TIMEOUT_SECONDS 120
+
 #endif //ADBCAT_ADBCAT_H

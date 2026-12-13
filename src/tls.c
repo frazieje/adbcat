@@ -89,7 +89,12 @@ static int require_certificate_for(SSL *ssl, const char *hostname) {
     }
     ERR_clear_error();
     X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-    return SSL_set1_host(ssl, hostname) == 1 && SSL_set_tlsext_host_name(ssl, hostname) == 1;
+#if OPENSSL_VERSION_MAJOR >= 4
+    const int name_set = SSL_set1_dnsname(ssl, hostname);
+#else
+    const int name_set = SSL_set1_host(ssl, hostname);
+#endif
+    return name_set == 1 && SSL_set_tlsext_host_name(ssl, hostname) == 1;
 }
 
 static struct bufferevent *wrap_ssl(

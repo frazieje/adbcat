@@ -15,8 +15,15 @@
 #include "tls.h"
 #include "utils.h"
 
-/* How long an adb connection whose client is gone may take to accept the data still queued for it. */
+/* How long an adb connection whose client is gone may stall while accepting the data still queued for it. */
 #define ADB_FLUSH_TIMEOUT_SECONDS 10
+/* How many clients may have an adb connection open at once. */
+#define MAX_OPEN_ADB_CONNECTIONS 256
+/*
+ * Closed connections stay in the table until the gateway confirms them. A gateway that keeps opening clients
+ * without ever confirming is not one to stay connected to.
+ */
+#define MAX_TRACKED_ADB_CONNECTIONS (4 * MAX_OPEN_ADB_CONNECTIONS)
 
 /*
  * The adb server's end of one remote client's connection.
@@ -43,6 +50,7 @@ static struct {
     int frame_in_progress;
     uint32_t frame_client_id;
     uint64_t frame_bytes_remaining;
+    size_t open_adb_connections;
     /* how many adb connections have reading from the gateway paused */
     size_t gateway_pause_count;
     /* set while adb connections are paused because the gateway connection's output is backed up */
@@ -115,6 +123,8 @@ static void resume_gateway_for(adb_connection_t *cxn) {
     bufferevent_setwatermark(cxn->adb_bev, EV_WRITE, 0, 0);
     if (--server.gateway_pause_count == 0 && !server.stopping) {
         bufferevent_enable(server.gateway_bev, EV_READ);
+        /* frames that arrived before the pause are still waiting; run gateway_readcb from the event loop */
+        bufferevent_trigger(server.gateway_bev, EV_READ, BEV_TRIG_IGNORE_WATERMARKS | BEV_TRIG_DEFER_CALLBACKS);
     }
 }
 
@@ -127,6 +137,7 @@ static void set_adb_reading(int enabled) {
             }
             if (enabled) {
                 bufferevent_enable(cxn->adb_bev, EV_READ);
+                bufferevent_trigger(cxn->adb_bev, EV_READ, BEV_TRIG_IGNORE_WATERMARKS | BEV_TRIG_DEFER_CALLBACKS);
             } else {
                 bufferevent_disable(cxn->adb_bev, EV_READ);
             }
@@ -135,15 +146,18 @@ static void set_adb_reading(int enabled) {
 }
 
 /* Stops reading from the adb server while the gateway connection has too much queued. */
-static void pause_adb_if_gateway_backed_up(void) {
-    if (server.adb_connections_paused
-        || evbuffer_get_length(bufferevent_get_output(server.gateway_bev)) < MAX_OUTPUT_BUFFER_SIZE) {
-        return;
+static int pause_adb_if_gateway_backed_up(void) {
+    if (server.adb_connections_paused) {
+        return 1;
+    }
+    if (evbuffer_get_length(bufferevent_get_output(server.gateway_bev)) < MAX_OUTPUT_BUFFER_SIZE) {
+        return 0;
     }
     log_verbose("gateway connection is backed up, pausing adb connections\n");
     server.adb_connections_paused = 1;
     bufferevent_setwatermark(server.gateway_bev, EV_WRITE, MAX_OUTPUT_BUFFER_SIZE / 2, 0);
     set_adb_reading(0);
+    return 1;
 }
 
 static void gateway_writecb(struct bufferevent *bev, void *ctx) {
@@ -172,7 +186,8 @@ static void adb_readcb(struct bufferevent *bev, void *ctx) {
     const adb_connection_t *cxn = ctx;
     struct evbuffer *src = bufferevent_get_input(bev);
     const size_t length = evbuffer_get_length(src);
-    if (length == 0) {
+    if (length == 0 || pause_adb_if_gateway_backed_up()) {
+        /* what was read stays in the input buffer, which the read watermark caps */
         return;
     }
 
@@ -184,7 +199,6 @@ static void adb_readcb(struct bufferevent *bev, void *ctx) {
         return;
     }
     log_verbose("relayed %zu bytes from adb server to client %" PRIu32 "\n", length, cxn->client_id);
-    pause_adb_if_gateway_backed_up();
 }
 
 static void adb_writecb(struct bufferevent *bev, void *ctx) {
@@ -201,18 +215,21 @@ static void close_adb_side(adb_connection_t *cxn) {
     resume_gateway_for(cxn);
     bufferevent_free(cxn->adb_bev);
     cxn->adb_bev = NULL;
+    server.open_adb_connections--;
     send_frame_header(frame_close, cxn->client_id, 0);
 }
 
 static void adb_eventcb(struct bufferevent *bev, short what, void *ctx) {
     adb_connection_t *cxn = ctx;
-    if (!(what & (BEV_EVENT_EOF | BEV_EVENT_ERROR))) {
+    if (!(what & (BEV_EVENT_EOF | BEV_EVENT_ERROR | BEV_EVENT_TIMEOUT))) {
         return;
     }
     if (what & BEV_EVENT_ERROR) {
         char reason[256];
         tls_describe_error(bev, reason, sizeof(reason));
         log_verbose("adb server connection error for client %" PRIu32 ": %s\n", cxn->client_id, reason);
+    } else if (what & BEV_EVENT_TIMEOUT) {
+        log_verbose("adb server stopped reading from client %" PRIu32 ", dropping it\n", cxn->client_id);
     } else {
         log_verbose("adb server closed the connection of client %" PRIu32 "\n", cxn->client_id);
     }
@@ -253,6 +270,7 @@ static void handle_client_closed(uint32_t client_id) {
     }
 
     resume_gateway_for(cxn);
+    server.open_adb_connections--;
     if (evbuffer_get_length(bufferevent_get_output(cxn->adb_bev)) == 0) {
         free_detached(cxn);
         return;
@@ -281,6 +299,12 @@ static adb_connection_t *open_adb_connection(uint32_t client_id) {
         return NULL;
     }
 
+    if (server.open_adb_connections >= MAX_OPEN_ADB_CONNECTIONS) {
+        fprintf(stderr, "Too many clients, turning away client %" PRIu32 "\n", client_id);
+        send_frame_header(frame_close, client_id, 0);
+        return cxn;
+    }
+
     log_verbose("opening adb server connection for client %" PRIu32 "\n", client_id);
     cxn->adb_bev = bufferevent_socket_new(server.base, -1, BEV_OPT_CLOSE_ON_FREE | BEV_OPT_DEFER_CALLBACKS);
     if (cxn->adb_bev != NULL
@@ -294,8 +318,11 @@ static adb_connection_t *open_adb_connection(uint32_t client_id) {
         return cxn;
     }
 
+    const struct timeval stall_timeout = { WRITE_STALL_TIMEOUT_SECONDS, 0 };
+    server.open_adb_connections++;
     bufferevent_setcb(cxn->adb_bev, adb_readcb, adb_writecb, adb_eventcb, cxn);
     bufferevent_setwatermark(cxn->adb_bev, EV_READ, 0, MAX_INPUT_BUFFER_SIZE);
+    bufferevent_set_timeouts(cxn->adb_bev, NULL, &stall_timeout);
     bufferevent_enable(cxn->adb_bev, EV_WRITE);
     if (!server.adb_connections_paused) {
         bufferevent_enable(cxn->adb_bev, EV_READ);
@@ -360,7 +387,7 @@ static int read_frame_header(struct evbuffer *src) {
 /*
  * Moves as much of the current forward frame as is buffered to the adb connection of the client it is from.
  *
- * @return 1 if the payload buffered so far was consumed, 0 if the server is stopping
+ * @return 1 if the payload buffered so far was consumed, 0 if reading has to stop for now
  */
 static int relay_frame_payload(struct evbuffer *src) {
     const size_t available = evbuffer_get_length(src);
@@ -371,6 +398,11 @@ static int relay_frame_payload(struct evbuffer *src) {
 
     adb_connection_t *cxn = find_adb_connection(client_id);
     if (cxn == NULL) {
+        if (adb_connections.size >= MAX_TRACKED_ADB_CONNECTIONS) {
+            fprintf(stderr, "The gateway is not confirming closed clients\n");
+            stop_server(1);
+            return 0;
+        }
         cxn = open_adb_connection(client_id);
         if (cxn == NULL) {
             fprintf(stderr, "Out of memory\n");
@@ -384,15 +416,17 @@ static int relay_frame_payload(struct evbuffer *src) {
         evbuffer_drain(src, chunk);
     } else {
         struct evbuffer *dst = bufferevent_get_output(cxn->adb_bev);
+        if (evbuffer_get_length(dst) >= MAX_OUTPUT_BUFFER_SIZE) {
+            /* the rest stays in the gateway connection's input buffer until this connection catches up */
+            pause_gateway_for(cxn);
+            return 0;
+        }
         if (evbuffer_remove_buffer(src, dst, chunk) != (int) chunk) {
             fprintf(stderr, "Out of memory while relaying to the adb server\n");
             stop_server(1);
             return 0;
         }
         log_verbose("relayed %zu bytes from client %" PRIu32 " to adb server\n", chunk, client_id);
-        if (evbuffer_get_length(dst) >= MAX_OUTPUT_BUFFER_SIZE) {
-            pause_gateway_for(cxn);
-        }
     }
 
     server.frame_bytes_remaining -= chunk;
