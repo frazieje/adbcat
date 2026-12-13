@@ -435,8 +435,14 @@ class BasicRelayTests(RelayTestCase):
         self.relay.start()
         self.relay.start_client(session_key="00112233445566778899aabbccddeeff")
         with self.relay.connect() as sock:
-            sock.sendall(b"host:version")
-            self.assertEqual(sock.recv(100), b"", self.relay.dump())
+            # The refusal can overtake the request, and a connection closed
+            # with a request still on its way is reset rather than ended.
+            try:
+                sock.sendall(b"host:version")
+                answer = sock.recv(100)
+            except ConnectionError:
+                answer = b""
+            self.assertEqual(answer, b"", self.relay.dump())
         self.relay.client.wait_for_line(r"Check the session key")
         self.assert_all_alive()
 
@@ -723,11 +729,16 @@ class GatewayProtocolTests(RelayTestCase):
         # Far more than the gateway is willing to buffer for a client that
         # does not read, so the gateway stops reading from the server.
         blob = bytes(8 * 1024 * 1024)
-        flood = threading.Thread(
-            target=lambda: server.sendall(
-                FRAME_HEADER.pack(b"FWARD", stalled_id, len(blob)) + blob
-                + FRAME_HEADER.pack(b"FWARD", reader_id, 4) + b"done"),
-            daemon=True)
+
+        def send_flood():
+            data = (FRAME_HEADER.pack(b"FWARD", stalled_id, len(blob)) + blob
+                    + FRAME_HEADER.pack(b"FWARD", reader_id, 4) + b"done")
+            # In pieces: Windows accepts a single send of any size at once
+            # and only makes the next one wait.
+            for start in range(0, len(data), 65536):
+                server.sendall(data[start:start + 65536])
+
+        flood = threading.Thread(target=send_flood, daemon=True)
         flood.start()
         time.sleep(1)
         self.assertTrue(flood.is_alive(), "the gateway buffered 8MB for a stalled client")
