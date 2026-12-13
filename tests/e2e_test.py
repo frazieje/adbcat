@@ -20,6 +20,7 @@ import socket
 import socketserver
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -291,6 +292,17 @@ class RelayTestCase(unittest.TestCase):
     def setUp(self):
         self.relay = Relay(cleartext=self.cleartext, tls_dir=self.tls_dir)
         self.addCleanup(self.relay.stop)
+
+    def run(self, result=None):
+        # The processes' own output is the only way to debug a failure.
+        problems_before = len(result.failures) + len(result.errors) if result else 0
+        outcome = super().run(result)
+        if result and len(result.failures) + len(result.errors) > problems_before:
+            relay = getattr(self, "relay", None)
+            if relay is not None:
+                sys.stderr.write(f"\n===== process output for {self.id()} =====\n"
+                                 f"{relay.dump()}\n")
+        return outcome
 
     def roundtrip(self, sock, payload):
         sock.sendall(payload)

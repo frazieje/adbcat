@@ -32,7 +32,7 @@ jobs:
         run: ADBCAT_BIN=build/adbcat python3 tests/e2e_test.py -v
 
   macos:
-    name: macOS
+    name: macOS (sanitizers)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -41,7 +41,10 @@ jobs:
       - name: Build
         run: |
           export PKG_CONFIG_PATH="$(brew --prefix openssl@3)/lib/pkgconfig:$(brew --prefix libevent)/lib/pkgconfig"
-          cmake -B build -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" && cmake --build build
+          cmake -B build -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" \
+            "-DCMAKE_C_FLAGS=-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+          cmake --build build
       - name: Test
         run: ADBCAT_BIN=build/adbcat python3 tests/e2e_test.py -v
 
