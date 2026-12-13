@@ -1,755 +1,483 @@
 #include "gateway.h"
+#include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <netinet/in.h>
-#include "adbcat.h"
-#include "hashtable.h"
-#include "utils.h"
-#include <event2/bufferevent.h>
 #include <event2/buffer.h>
+#include <event2/bufferevent.h>
+#include <event2/bufferevent_ssl.h>
 #include <event2/event.h>
 #include <event2/listener.h>
-#include <event2/bufferevent_ssl.h>
 #include <openssl/ssl.h>
-#include <openssl/err.h>
+#include "adbcat.h"
+#include "gateway_sessions.h"
+#include "log.h"
+#include "protocol.h"
+#include "tls.h"
+#include "utils.h"
 
-#define READ_RESULT_SHORT_READ 0
-#define READ_RESULT_OK 1
-#define READ_RESULT_ERROR (-1)
+#define CLOSING_TIMEOUT_SECONDS 10
+#define LISTEN_BACKLOG 8192
 
-#define WRITE_RESULT_OK 2
-#define WRITE_RESULT_ERROR (-2)
-#define WRITE_RESULT_SHUTDOWN 4
+enum relay_result {
+    relay_ok,
+    /* not enough input buffered yet to make progress */
+    relay_need_more_data,
+    /* the connection misbehaved and has to be closed */
+    relay_error,
+    /* a server asked for the peer (one of its clients) to be closed */
+    relay_close_peer
+};
 
-enum gateway_connection_state { active, closing_error, closing_by_peer };
-
-#define LL_ADD(item, list) { \
-    item->prev = NULL; \
-    item->next = list; \
-    list = item; \
-    if (list->next != NULL) list->next->prev = item; \
-}
-
-#define LL_REMOVE(item, list) { \
-    if (item->prev != NULL) item->prev->next = item->next; \
-    if (item->next != NULL) item->next->prev = item->prev; \
-    if (list == item) list = item->next; \
-    item->prev = item->next = NULL; \
-}
-
-enum gateway_connection_mode { gateway_client, gateway_server, unknown };
-
-typedef struct gateway_connection_t {
-    struct bufferevent *bev;
-    char addr_str[ADDRESS_STRING_SIZE];
-    unsigned char session_key[SESSION_KEY_SIZE];
-    enum gateway_connection_mode type;
-    gateway_message_t *current_message;
-    uint64_t current_message_sent;
-    enum gateway_connection_state state;
-    struct gateway_connection_t *prev;
-    struct gateway_connection_t *next;
-} gateway_connection_t;
-
-typedef struct gateway_connection_ref_t {
-    gateway_connection_t *value;
-} gateway_connection_ref_t;
-
-typedef struct gateway_settings_t {
-    SSL_CTX *ssl_ctx;
-    int cleartext_enabled;
-    int verbose_enabled;
-} gateway_settings_t;
-
-static gateway_settings_t gw_settings;
-
-static HashTable gateway_clients = HT_INITIALIZER
-static HashTable gateway_servers = HT_INITIALIZER
-
-static void gateway_log(char *str, ...) {
-    if (gw_settings.verbose_enabled) {
-        va_list valist;
-        va_start(valist, str);
-        vfprintf(stdout, str, valist);
-        va_end(valist);
-        fflush(stdout);
-    }
-}
-
-static int remove_server(gateway_connection_t *server) {
-    if (server == NULL) {
-        return 0;
-    }
-    ht_erase(&gateway_servers, server->session_key);
-    return 1;
-}
-
-static int add_server(gateway_connection_t *server) {
-    if (server == NULL) {
-        return 0;
-    }
-    gateway_connection_ref_t *existing_clients_ref = ht_lookup( &gateway_clients,server->session_key);
-    gateway_connection_t *existing_clients = NULL;
-    if (existing_clients_ref != NULL) {
-        existing_clients = existing_clients_ref->value;
-    }
-    if (existing_clients != NULL) {
-        server->next = existing_clients;
-    }
-
-    gateway_connection_ref_t ref = { .value = server };
-    ht_insert(&gateway_servers, server->session_key, &ref);
-    return 1;
-}
-
-static int remove_client(gateway_connection_t *client) {
-    if (client == NULL) {
-        return 0;
-    }
-    gateway_connection_ref_t *existing_clients_ref = ht_lookup(&gateway_clients, client->session_key);
-    gateway_connection_t *existing_clients = NULL;
-    if (existing_clients_ref != NULL) {
-        existing_clients = existing_clients_ref->value;
-    }
-    if (existing_clients != NULL) {
-        gateway_connection_t *curr = existing_clients;
-        gateway_connection_t *dupe = NULL;
-        while (curr != NULL) {
-            if (curr->bev == client->bev) {
-                dupe = curr;
-                break;
-            }
-            curr = curr->next;
-        }
-        if (dupe != NULL) {
-            LL_REMOVE(dupe, existing_clients)
-            if (existing_clients != NULL) {
-                gateway_connection_ref_t ref = { .value = existing_clients };
-                ht_insert(&gateway_clients, existing_clients->session_key, &ref);
-            } else {
-                ht_erase(&gateway_clients, client->session_key);
-            }
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static int add_client(gateway_connection_t *client) {
-    if (client == NULL) {
-        return 0;
-    }
-    gateway_connection_ref_t *existing_clients_ref = ht_lookup(&gateway_clients, client->session_key);
-    gateway_connection_t *existing_clients = NULL;
-    if (existing_clients_ref != NULL) {
-        existing_clients = existing_clients_ref->value;
-    }
-    if (existing_clients != NULL) {
-        gateway_connection_t *curr = existing_clients;
-        gateway_connection_t *dupe = NULL;
-        while (curr != NULL) {
-            if (curr->bev == client->bev) {
-                dupe = curr;
-                break;
-            }
-            curr = curr->next;
-        }
-        if (dupe == NULL) {
-            gateway_log("adding new client to ll %s\n", client->addr_str);
-            LL_ADD(client, existing_clients)
-            gateway_connection_ref_t ref = { .value = existing_clients };
-            ht_insert(&gateway_clients, client->session_key, &ref);
-            return 1;
-        }
-    } else {
-        gateway_log("adding new client to ht %s\n", client->addr_str);
-        gateway_connection_ref_t ref = { .value = client };
-        ht_insert(&gateway_clients, client->session_key, &ref);
-        return 1;
-    }
-    return 0;
-}
+/* NULL when the gateway runs in cleartext mode. */
+static SSL_CTX *accept_ssl_ctx;
 
 static void readcb(struct bufferevent *bev, void *ctx);
+
+static void writecb(struct bufferevent *bev, void *ctx);
 
 static void drained_writecb(struct bufferevent *bev, void *ctx);
 
 static void eventcb(struct bufferevent *bev, short events, void *ctx);
 
-static int closeClient(gateway_connection_t *conn) {
-    gateway_log("closing client %s\n", conn->addr_str);
-    int result = 0;
-    if (conn->type == gateway_client) {
-        result = remove_client(conn);
-    } else if (conn->type == gateway_server) {
-        result = remove_server(conn);
+/****************** HANDSHAKE ******************/
+
+static int has_role(const gateway_connection_t *conn) {
+    return conn->role == role_server || conn->role == role_client;
+}
+
+static int has_session(const gateway_connection_t *conn) {
+    return !session_key_is_empty(conn->session_key);
+}
+
+static enum relay_result read_hello(gateway_connection_t *conn) {
+    unsigned char hello[HANDSHAKE_HELLO_SIZE];
+    struct evbuffer *input = bufferevent_get_input(conn->bev);
+    const size_t input_length = evbuffer_get_length(input);
+    if (input_length < HANDSHAKE_HELLO_SIZE) {
+        log_verbose("short read from new client %s, aborting for now\n", conn->addr_str);
+        return relay_need_more_data;
     }
+    int nbytes = evbuffer_remove(input, hello, HANDSHAKE_HELLO_SIZE);
+    log_verbose("removed %d from buffer of length %lu\n", nbytes, input_length);
+    if (!protocol_hello_has_magic(hello)) {
+        fprintf(stderr, "new client %s handshake failed 0x143\n", conn->addr_str);
+        return relay_error;
+    }
+    switch (protocol_parse_hello_role(hello)) {
+        case role_client:
+            log_verbose("%s indicated a client session type\n", conn->addr_str);
+            conn->role = role_client;
+            return relay_ok;
+        case role_server:
+            log_verbose("%s indicated a server session type\n", conn->addr_str);
+            conn->role = role_server;
+            return relay_ok;
+        default:
+            fprintf(stderr, "new client %s handshake failed 0x322\n", conn->addr_str);
+            return relay_error;
+    }
+}
+
+/* A client names the session it wants to join. */
+static enum relay_result read_session_key(gateway_connection_t *conn) {
+    struct evbuffer *input = bufferevent_get_input(conn->bev);
+    const size_t input_length = evbuffer_get_length(input);
+    if (input_length < SESSION_KEY_SIZE) {
+        log_verbose("short read from client session %s, aborting for now\n", conn->addr_str);
+        return relay_need_more_data;
+    }
+    int nbytes = evbuffer_remove(input, conn->session_key, SESSION_KEY_SIZE);
+    if (nbytes != SESSION_KEY_SIZE) {
+        return relay_error;
+    }
+    log_verbose("removed %d from buffer of length %lu\n", nbytes, input_length);
+    return has_session(conn) ? relay_ok : relay_error;
+}
+
+/* A server is given a fresh session by the gateway. */
+static enum relay_result assign_session_key(gateway_connection_t *conn) {
+    unsigned char session_key[SESSION_KEY_SIZE];
+    unsigned char response[SESSION_RESPONSE_SIZE];
+    generate_session_key(session_key);
+    protocol_write_session_response(response, session_key);
+    if (evbuffer_add(bufferevent_get_output(conn->bev), response, SESSION_RESPONSE_SIZE) != 0) {
+        return relay_error;
+    }
+    memcpy(conn->session_key, session_key, SESSION_KEY_SIZE);
+    return relay_ok;
+}
+
+/* Moves the handshake forward as far as the buffered input allows. */
+static enum relay_result establish_session(gateway_connection_t *conn) {
+    enum relay_result result;
+    if (!has_role(conn)) {
+        log_verbose("%s does not have a connection type\n", conn->addr_str);
+        result = read_hello(conn);
+        if (result != relay_ok) {
+            return result;
+        }
+    }
+
+    if (!has_session(conn)) {
+        log_verbose("%s does not have an active session\n", conn->addr_str);
+        result = conn->role == role_client ? read_session_key(conn) : assign_session_key(conn);
+        if (result != relay_ok) {
+            return result;
+        }
+    }
+
+    // FIXME(#17): runs on every read, not only when the handshake completes
+    if (gateway_sessions_add(conn)) {
+        gateway_sessions_print();
+    }
+
+    char session_key_str[SESSION_KEY_STRING_SIZE];
+    session_key_to_str(session_key_str, conn->session_key);
+    log_verbose("%s has session key %s\n", conn->addr_str, session_key_str);
+    return relay_ok;
+}
+
+/****************** RELAYING ******************/
+
+static void finish_frame(gateway_connection_t *conn) {
+    memset(&conn->relay, 0, sizeof(conn->relay));
+}
+
+/* Data from a server arrives in frames that say which client they are for. */
+static enum relay_result begin_frame_from_server(gateway_connection_t *conn) {
+    struct evbuffer *input = bufferevent_get_input(conn->bev);
+    if (conn->relay.in_progress) {
+        return relay_ok;
+    }
+    log_verbose("read new server message from %s\n", conn->addr_str);
+    if (evbuffer_get_length(input) < FRAME_HEADER_SIZE) {
+        log_verbose("not enough data to read server message from %s, aborting for now\n", conn->addr_str);
+        return relay_need_more_data;
+    }
+    char type[FRAME_TYPE_SIZE];
+    frame_header_t header = {0};
+    evbuffer_remove(input, type, FRAME_TYPE_SIZE);
+    if (!protocol_parse_frame_type(type, &header.type)) {
+        log_verbose("message is unrecognized, error\n");
+        return relay_error;
+    }
+    evbuffer_remove(input, &header.client_id, FRAME_CLIENT_ID_SIZE);
+    evbuffer_remove(input, &header.length, FRAME_LENGTH_SIZE);
+    if (header.type == frame_close) {
+        log_verbose("message from server %s is a close message for client %d with length %lu\n",
+                    conn->addr_str, header.client_id, header.length);
+    } else {
+        log_verbose("message from server %s is a fward message for client %d, with length %lu\n",
+                    conn->addr_str, header.client_id, header.length);
+    }
+    conn->relay.in_progress = 1;
+    conn->relay.header = header;
+    conn->relay.needs_header = 0;
+    conn->relay.bytes_sent = 0;
+    return relay_ok;
+}
+
+/* Data from a client is a raw byte stream; whatever is buffered becomes one frame for the server. */
+static enum relay_result begin_frame_from_client(gateway_connection_t *conn) {
+    if (conn->relay.in_progress) {
+        return relay_ok;
+    }
+    conn->relay.in_progress = 1;
+    conn->relay.header.type = frame_forward;
+    conn->relay.header.client_id = gateway_client_id(conn);
+    conn->relay.header.length = evbuffer_get_length(bufferevent_get_input(conn->bev));
+    conn->relay.needs_header = 1;
+    conn->relay.bytes_sent = 0;
+    return relay_ok;
+}
+
+static enum relay_result begin_frame(gateway_connection_t *conn) {
+    if (conn->role == role_server) {
+        return begin_frame_from_server(conn);
+    }
+    if (conn->role == role_client) {
+        return begin_frame_from_client(conn);
+    }
+    return relay_error;
+}
+
+/* The connection the current frame of `conn` has to be delivered to. */
+static gateway_connection_t *find_peer(const gateway_connection_t *conn) {
+    if (conn->role == role_server)
+        return gateway_sessions_find_client(conn->session_key, conn->relay.header.client_id);
+    if (conn->role == role_client)
+        return gateway_sessions_find_server(conn->session_key);
+    return NULL;
+}
+
+static enum relay_result handle_missing_peer(gateway_connection_t *conn) {
+    struct evbuffer *input = bufferevent_get_input(conn->bev);
+    const size_t input_length = evbuffer_get_length(input);
+    log_verbose("peer not found for client %s", conn->addr_str);
+    if (input_length <= MAX_INPUT_BUFFER_SIZE) {
+        // FIXME(#11): nothing is consumed, so the caller's loop never ends
+        log_verbose(", aborting for now \n");
+        return relay_ok;
+    }
+    evbuffer_drain(input, input_length);
+    if (conn->role == role_client) {
+        log_verbose(", drained and closing %s\n", conn->addr_str);
+        return relay_error;
+    }
+    log_verbose(", drained %s\n", conn->addr_str);
+    return relay_ok;
+}
+
+/* Stops reading from `source` until `destination` has written out part of its backlog. */
+static void pause_until_drained(gateway_connection_t *source, gateway_connection_t *destination) {
+    log_verbose("peer %s buffer full, disable %s until drained\n", destination->addr_str, source->addr_str);
+    bufferevent_setcb(destination->bev, readcb, drained_writecb, eventcb, destination);
+    bufferevent_setwatermark(destination->bev, EV_WRITE, MAX_OUTPUT_BUFFER_SIZE / 2, MAX_OUTPUT_BUFFER_SIZE);
+    bufferevent_disable(source->bev, EV_READ);
+}
+
+/* Moves as much of the current frame of `conn` as is buffered over to its peer. */
+static enum relay_result relay_frame(gateway_connection_t *conn, gateway_connection_t **peer_out) {
+    struct evbuffer *input = bufferevent_get_input(conn->bev);
+    gateway_relay_progress_t *relay = &conn->relay;
+    if (!relay->in_progress)
+        return relay_ok;
+
+    gateway_connection_t *peer = find_peer(conn);
+    *peer_out = peer;
+    if (peer == NULL) {
+        return handle_missing_peer(conn);
+    }
+    if (relay->header.type == frame_close) {
+        finish_frame(conn);
+        return relay_close_peer;
+    }
+
+    struct evbuffer *peer_output = bufferevent_get_output(peer->bev);
+    if (relay->needs_header) {
+        log_verbose("message from %s to %s requires preamble, adding\n", conn->addr_str, peer->addr_str);
+        unsigned char header[FRAME_HEADER_SIZE];
+        protocol_write_frame_header(header, &relay->header);
+        evbuffer_add(peer_output, header, FRAME_HEADER_SIZE);
+    }
+
+    // FIXME(#7): the length comes from the peer and sizes a stack array
+    uint64_t remaining = relay->header.length - relay->bytes_sent;
+    char data[remaining];
+    int nbytes = evbuffer_remove(input, data, remaining);
+    evbuffer_add(peer_output, data, nbytes);
+    relay->bytes_sent += nbytes;
+    log_verbose("wrote %d bytes (%d total) of %d from fd %d\n",
+                nbytes, relay->bytes_sent, relay->header.length, relay->header.client_id);
+
+    if (evbuffer_get_length(peer_output) >= MAX_OUTPUT_BUFFER_SIZE) {
+        pause_until_drained(conn, peer);
+    }
+    if (relay->header.length == relay->bytes_sent) {
+        log_verbose("message finished from %d\n", relay->header.client_id);
+        finish_frame(conn);
+    }
+    return relay_ok;
+}
+
+/* Relays everything buffered on `conn`. `peer_out` is set to the last connection data was relayed to. */
+static enum relay_result relay_input(gateway_connection_t *conn, gateway_connection_t **peer_out) {
+    struct evbuffer *input = bufferevent_get_input(conn->bev);
+    size_t input_length;
+    enum relay_result result;
+    while ((input_length = evbuffer_get_length(input)) > 0) {
+        log_verbose("%lu left in buffer from %s...\n", input_length, conn->addr_str);
+        result = begin_frame(conn);
+        if (result != relay_ok) {
+            return result;
+        }
+        result = relay_frame(conn, peer_out);
+        if (result != relay_ok) {
+            return result;
+        }
+    }
+    log_verbose("no bytes left to handle for %s\n", conn->addr_str);
+    return relay_ok;
+}
+
+/****************** CLOSING ******************/
+
+/* Removes the connection from its session and releases it. Returns 1 if it was part of a session. */
+static int destroy_connection(gateway_connection_t *conn) {
+    log_verbose("closing client %s\n", conn->addr_str);
+    int was_registered = gateway_sessions_remove(conn);
+    // FIXME(#13): the bufferevent is used after it is freed, and closes the socket itself
     bufferevent_free(conn->bev);
     evutil_closesocket(bufferevent_getfd(conn->bev));
     free(conn);
-    return result;
+    return was_registered;
 }
 
+/*
+ * Stops relaying for the connection. It is destroyed once its pending output has been written (see
+ * finish_closing_if_flushed), or after a timeout if the other end does not cooperate.
+ */
+static void start_closing(gateway_connection_t *conn, enum gateway_connection_state closing_state) {
+    if (conn->state != connection_active)
+        return;
+    conn->state = closing_state;
+    struct timeval timeout = { CLOSING_TIMEOUT_SECONDS, 0 };
+    bufferevent_set_timeouts(conn->bev, &timeout, &timeout);
+}
+
+/*
+ * Advances the TLS closing handshake.
+ *
+ * @return 1 when the shutdown is complete, 0 when it is waiting on the peer, -1 if it failed
+ */
 static int drive_tls_shutdown(gateway_connection_t *conn) {
-    const SSL *ssl = bufferevent_openssl_get_ssl(conn->bev);
-    const int r = SSL_shutdown((SSL *)ssl);
-    if (r == 1) {
+    SSL *ssl = bufferevent_openssl_get_ssl(conn->bev);
+    const int result = SSL_shutdown(ssl);
+    if (result == 1) {
         return 1;
     }
-    if (r == 0) {
+    if (result == 0) {
         // close_notify sent, waiting for peer's close_notify
         // keep the connection alive and keep reading
         bufferevent_enable(conn->bev, EV_READ | EV_WRITE);
         return 0;
     }
 
-    const int err = SSL_get_error((SSL *)ssl, r);
-    if (err == SSL_ERROR_WANT_READ) {
-        gateway_log("closing client %s ssl error want read\n", conn->addr_str);
+    const int error = SSL_get_error(ssl, result);
+    if (error == SSL_ERROR_WANT_READ) {
+        log_verbose("closing client %s ssl error want read\n", conn->addr_str);
         bufferevent_enable(conn->bev, EV_READ);
         return 0;
     }
-    if (err == SSL_ERROR_WANT_WRITE) {
-        gateway_log("closing client %s ssl error want write\n", conn->addr_str);
+    if (error == SSL_ERROR_WANT_WRITE) {
+        log_verbose("closing client %s ssl error want write\n", conn->addr_str);
         bufferevent_enable(conn->bev, EV_WRITE);
         return 0;
     }
-    gateway_log("closing client %s ssl error %d\n", conn->addr_str, err);
+    log_verbose("closing client %s ssl error %d\n", conn->addr_str, error);
 
     return -1;
 }
 
-
-static void close_on_finished_writecb(struct bufferevent *bev, void *ctx) {
-    struct evbuffer *b = bufferevent_get_output(bev);
-    gateway_connection_t *conn = ctx;
-    if (evbuffer_get_length(b) == 0) {
-        gateway_log("writing finished, closing client %s now\n", conn->addr_str);
-        if (!gw_settings.cleartext_enabled) {
-            const int done = drive_tls_shutdown(conn);
-            printf("read tls shutdown returned %d\n", done);
-            if (done == 1 || done == -1) {
-                bufferevent_free(bev);
-                free(conn);
-            }
-        } else {
-            bufferevent_free(bev);
-            free(conn);
-        }
-    }
-}
-
-
-static void closeClientOnFinished(gateway_connection_t *conn) {
-    gateway_log("closing client %s on finished\n", conn->addr_str);
-    if (conn->type == gateway_client) {
-        remove_client(conn);
-    } else if (conn->type == gateway_server) {
-        remove_server(conn);
-    }
-    if (evbuffer_get_length(bufferevent_get_output(conn->bev)) > 0) {
-        gateway_log("closing client %s on finished write\n", conn->addr_str);
-        bufferevent_setcb(conn->bev,
-                          NULL, close_on_finished_writecb,
-                          eventcb, conn);
-        bufferevent_disable(conn->bev, EV_READ);
-    } else {
-        printf("closing client %s freeing resources\n", conn->addr_str);
-        bufferevent_free(conn->bev);
-        free(conn);
-    }
-}
-
-static gateway_connection_t *get_server_connection(const unsigned char *session_key) {
-    if (memcmp(session_key, EMPTY_SESSION, SESSION_KEY_SIZE) == 0) {
-        return NULL;
-    }
-    const gateway_connection_ref_t *result = ht_lookup(&gateway_servers, (unsigned char *)session_key);
-    if (result != NULL) {
-        return result->value;
-    } else {
-        return NULL;
-    }
-}
-
-static gateway_connection_t *get_client_connection(const unsigned char *session_key, uint32_t from) {
-    if (memcmp(session_key, EMPTY_SESSION, SESSION_KEY_SIZE) == 0) {
-        return NULL;
-    }
-    const gateway_connection_ref_t *existing_clients_ref = ht_lookup(&gateway_clients, (unsigned char *)session_key);
-    gateway_connection_t *existing_clients = NULL;
-    if (existing_clients_ref != NULL) {
-        existing_clients = existing_clients_ref->value;
-    }
-    if (existing_clients != NULL) {
-        gateway_connection_t *curr = existing_clients;
-        while (curr != NULL) {
-            if (from == bufferevent_getfd(curr->bev)) {
-                return curr;
-            }
-            curr = curr->next;
-        }
-    }
-    return NULL;
-}
-
-static gateway_connection_t *get_peer(const gateway_connection_t *conn) {
-    gateway_connection_t *peer = NULL;
-    if (conn->type == gateway_server)
-        peer = get_client_connection(conn->session_key, conn->current_message->from);
-    if (conn->type == gateway_client)
-        peer = get_server_connection(conn->session_key);
-    return peer;
-}
-
-static void printConnection(gateway_connection_t *conn) {
-    char session_key_str[SESSION_KEY_SIZE * 2 + 1];
-    get_session_key_str(session_key_str, conn->session_key);
-    if (conn->type == gateway_server) {
-        printf("%s server %s\n", session_key_str, conn->addr_str);
-    } else {
-        printf("%s client %s\n", session_key_str, conn->addr_str);
-    }
-}
-
-static void printConnections() {
-    int count = 0;
-    printf("\nACTIVE CONNECTIONS\n");
-    if (gateway_servers.size == 0 && gateway_clients.size == 0) {
-        printf("--no active connections\n");
-        return;
-    }
-    size_t chain;
-    HTNode* node;
-    HTNode* next;
-    for (chain = 0; chain < gateway_servers.capacity; ++chain) {
-        for (node = gateway_servers.nodes[chain]; node;) {
-            next = node->next;
-            gateway_connection_t *curr_server = ((gateway_connection_ref_t *)node->value)->value;
-            count++;
-            printConnection(curr_server);
-            node = next;
-        }
-    }
-    for (chain = 0; chain < gateway_clients.capacity; ++chain) {
-        for (node = gateway_clients.nodes[chain]; node;) {
-            next = node->next;
-            gateway_connection_t *curr_client = ((gateway_connection_ref_t *)node->value)->value;
-            while (curr_client != NULL) {
-                count++;
-                printConnection(curr_client);
-                curr_client = curr_client->next;
-            }
-            node = next;
-        }
-    }
-    printf("Total: %d\n\n", count);
-}
-
-static int has_conn_type(gateway_connection_t *conn) {
-    return conn->type == gateway_server || conn->type == gateway_client;
-}
-
-static int has_active_session(gateway_connection_t *conn) {
-    return memcmp(conn->session_key, EMPTY_SESSION, SESSION_KEY_SIZE);
-}
-
-static int read_conn_type(gateway_connection_t *conn) {
-    const int min_length = MAGIC_BYTES_SIZE + SESSION_TYPE_SIZE;
-    char data[MAGIC_BYTES_SIZE + SESSION_TYPE_SIZE];
-    if (conn->type != unknown) {
-        return READ_RESULT_OK;
-    }
-    struct evbuffer *input = bufferevent_get_input(conn->bev);
-    const size_t input_length = evbuffer_get_length(input);
-    //session is not yet set, try to read start line
-    if (evbuffer_get_length(input) < min_length) {
-        gateway_log("short read from new client %s, aborting for now\n", conn->addr_str);
-        return READ_RESULT_SHORT_READ;
-    }
-    int nbytes = evbuffer_remove(input, data, min_length); //remove maximum size of first line
-    gateway_log("removed %d from buffer of length %lu\n", nbytes, input_length);
-    if (memcmp(data, MAGIC_BYTES, MAGIC_BYTES_SIZE) != 0) {
-        fprintf(stderr, "new client %s handshake failed 0x143\n", conn->addr_str);
-        return READ_RESULT_ERROR;
-    }
-    if (memcmp(&data[MAGIC_BYTES_SIZE], SESSION_TYPE_CLIENT, SESSION_TYPE_SIZE) == 0) {
-        gateway_log("%s indicated a client session type\n", conn->addr_str);
-        conn->type = gateway_client;
-    } else if (memcmp(&data[MAGIC_BYTES_SIZE], SESSION_TYPE_SERVER, SESSION_TYPE_SIZE) == 0) {
-        gateway_log("%s indicated a server session type\n", conn->addr_str);
-        conn->type = gateway_server;
-    } else {
-        fprintf(stderr, "new client %s handshake failed 0x322\n", conn->addr_str);
-        return READ_RESULT_ERROR;
-    }
-    return READ_RESULT_OK;
-}
-
-static int read_session_key(gateway_connection_t *conn) {
-    struct evbuffer *input = bufferevent_get_input(conn->bev);
-    const size_t input_length = evbuffer_get_length(input);
-    if (input_length < SESSION_KEY_SIZE) {
-        gateway_log("short read from client session %s, aborting for now\n", conn->addr_str);
-        return READ_RESULT_SHORT_READ;
-    }
-    int nbytes = evbuffer_remove(input, conn->session_key, SESSION_KEY_SIZE);
-    if (nbytes == SESSION_KEY_SIZE) {
-        gateway_log("removed %d from buffer of length %lu\n", nbytes, input_length);
-        if (memcmp(EMPTY_SESSION, conn->session_key, SESSION_KEY_SIZE) != 0) {
-            return READ_RESULT_OK;
-        }
-    }
-    return READ_RESULT_ERROR;
-}
-
-static int send_session_key_response(const gateway_connection_t *conn, const unsigned char *session_key) {
-    struct evbuffer *output = bufferevent_get_output(conn->bev);
-    unsigned char response[SESSION_OK_RESPONSE_SIZE + SESSION_KEY_SIZE];
-    memcpy(response, SESSION_OK_RESPONSE, SESSION_OK_RESPONSE_SIZE);
-    memcpy(&response[SESSION_OK_RESPONSE_SIZE], session_key, SESSION_KEY_SIZE);
-    if (evbuffer_add(output, response, SESSION_OK_RESPONSE_SIZE + SESSION_KEY_SIZE) == 0) {
-        return WRITE_RESULT_OK;
-    }
-    return WRITE_RESULT_ERROR;
-}
-
-static int process_server_read(gateway_connection_t *conn) {
-    const gateway_message_t *message = conn->current_message;
-    const struct evbuffer *input = bufferevent_get_input(conn->bev);
-    const size_t input_length = evbuffer_get_length(input);
-    if (message == NULL) {
-        gateway_log("read new server message from %s\n", conn->addr_str);
-        int min_msg_length = SERVER_MSG_TYPE_SIZE + SERVER_MSG_FROM_SIZE + SERVER_FWD_LENGTH_SIZE;
-        if (input_length < min_msg_length) {
-            gateway_log("not enough data to read server message from %s, aborting for now\n", conn->addr_str);
-            return READ_RESULT_SHORT_READ;
-        }
-        char msg_type[SERVER_MSG_TYPE_SIZE + 1];
-        evbuffer_remove((struct evbuffer *)input, msg_type, SERVER_MSG_TYPE_SIZE);
-        msg_type[SERVER_MSG_TYPE_SIZE] = '\0';
-        gateway_message_t *new_message;
-        if (strncmp(msg_type, SERVER_CLOSE_MSG, SERVER_MSG_TYPE_SIZE) == 0) {
-            new_message = malloc(sizeof(gateway_message_t));
-            memset(new_message, 0, sizeof(gateway_message_t));
-            new_message->type = gw_msg_close;
-            evbuffer_remove((struct evbuffer *)input, &new_message->from, SERVER_MSG_FROM_SIZE);
-            evbuffer_remove((struct evbuffer *)input, &new_message->length, SERVER_FWD_LENGTH_SIZE);
-            gateway_log("message from server %s is a close message for client %d with length %lu\n", conn->addr_str, new_message->from, new_message->length);
-        } else if (strncmp(msg_type, SERVER_FWD_MSG, SERVER_MSG_TYPE_SIZE) == 0) {
-            new_message = malloc(sizeof(gateway_message_t));
-            memset(new_message, 0, sizeof(gateway_message_t));
-            new_message->type = gw_msg_forward;
-            evbuffer_remove((struct evbuffer *)input, &new_message->from, SERVER_MSG_FROM_SIZE);
-            evbuffer_remove((struct evbuffer *)input, &new_message->length, SERVER_FWD_LENGTH_SIZE);
-            gateway_log("message from server %s is a fward message for client %d, with length %lu\n", conn->addr_str, new_message->from,
-                   new_message->length);
-        } else {
-            gateway_log("message is unrecognized, error\n");
-            return READ_RESULT_ERROR;
-        }
-        conn->current_message = new_message;
-        conn->current_message_sent = 0;
-    }
-    return READ_RESULT_OK;
-}
-
-static int process_client_read(gateway_connection_t *conn) {
-    const size_t input_length = evbuffer_get_length(bufferevent_get_input(conn->bev));
-    uint32_t bevfd = bufferevent_getfd(conn->bev);
-    if (conn->current_message == NULL) {
-        gateway_message_t *new_message = malloc(sizeof(gateway_message_t));
-        memset(new_message, 0, sizeof(gateway_message_t));
-        new_message->type = gw_msg_forward;
-        new_message->requires_preamble = 1;
-        memcpy(&new_message->from, &bevfd, SERVER_MSG_FROM_SIZE);
-        memcpy(&new_message->length, &input_length, SERVER_FWD_LENGTH_SIZE);
-        conn->current_message = new_message;
-        conn->current_message_sent = 0;
-    }
-    return READ_RESULT_OK;
-}
-
-static int process_gateway_message(gateway_connection_t *conn, gateway_connection_t **peer_out) {
-    const struct evbuffer *input = bufferevent_get_input(conn->bev);
-    const gateway_message_t *message = conn->current_message;
-    if (message == NULL)
-        return WRITE_RESULT_OK;
-    gateway_connection_t *peer = get_peer(conn);
-    *peer_out = peer;
-    if (peer == NULL) {
-        gateway_log("peer not found for client %s", conn->addr_str);
-        size_t input_length = evbuffer_get_length(input);
-        if (input_length <= MAX_INPUT_BUFFER_SIZE) {
-            gateway_log(", aborting for now \n");
-            return WRITE_RESULT_OK;
-        }
-        evbuffer_drain((struct evbuffer *)input, input_length);
-        if (conn->type == gateway_client) {
-            gateway_log(", drained and closing %s\n", conn->addr_str);
-            return WRITE_RESULT_ERROR;
-        }
-        gateway_log(", drained %s\n", conn->addr_str);
-        return WRITE_RESULT_OK;
-    }
-    if (message->type == gw_msg_close) {
-        conn->current_message_sent = 0;
-        free(conn->current_message);
-        conn->current_message = NULL;
-        return WRITE_RESULT_SHUTDOWN;
-    }
-    struct evbuffer *peer_output = bufferevent_get_output(peer->bev);
-    if (message->requires_preamble) {
-        gateway_log("message from %s to %s requires preamble, adding\n", conn->addr_str, peer->addr_str);
-        int server_fwd_preamble_size = SERVER_MSG_TYPE_SIZE + SERVER_MSG_FROM_SIZE + SERVER_FWD_LENGTH_SIZE;
-        unsigned char preamble[server_fwd_preamble_size];
-        memcpy(preamble, SERVER_FWD_MSG, SERVER_MSG_TYPE_SIZE);
-        memcpy(&preamble[SERVER_MSG_TYPE_SIZE], &message->from, SERVER_MSG_FROM_SIZE);
-        memcpy(&preamble[SERVER_MSG_TYPE_SIZE + SERVER_MSG_FROM_SIZE], &message->length,
-               SERVER_FWD_LENGTH_SIZE);
-        evbuffer_add(peer_output, preamble, server_fwd_preamble_size);
-    }
-    uint64_t remaining = message->length - conn->current_message_sent;
-    char remaining_data[remaining];
-    int msg_nbytes = evbuffer_remove((struct evbuffer *)input, remaining_data, remaining);
-    evbuffer_add(peer_output, remaining_data, msg_nbytes);
-    conn->current_message_sent += msg_nbytes;
-    gateway_log("wrote %d bytes (%d total) of %d from fd %d\n", msg_nbytes, conn->current_message_sent, message->length, message->from);
-    if (evbuffer_get_length(peer_output) >= MAX_OUTPUT_BUFFER_SIZE) {
-        gateway_log("peer %s buffer full, disable %s until drained\n", peer->addr_str, conn->addr_str);
-        bufferevent_setcb(peer->bev, readcb, drained_writecb,
-                          eventcb, peer);
-        bufferevent_setwatermark(peer->bev, EV_WRITE, MAX_OUTPUT_BUFFER_SIZE / 2,
-                                 MAX_OUTPUT_BUFFER_SIZE);
-        bufferevent_disable(conn->bev, EV_READ);
-    }
-    if (message->length == conn->current_message_sent) {
-        gateway_log("message finished from %d\n", message->from);
-        conn->current_message_sent = 0;
-        free(conn->current_message);
-        conn->current_message = NULL;
-    }
-    return WRITE_RESULT_OK;
-}
-
-static int process_gateway_frame(gateway_connection_t *conn, gateway_connection_t **peer_out) {
-    struct evbuffer *input = bufferevent_get_input(conn->bev);
-    size_t input_length;
-    int res;
-    while ((input_length = evbuffer_get_length(input)) > 0) {
-        gateway_log("%lu left in buffer from %s...\n", input_length, conn->addr_str);
-        if (conn->type == gateway_server) {
-            res = process_server_read(conn);
-        } else if (conn->type == gateway_client) {
-            res = process_client_read(conn);
-        } else {
-            return READ_RESULT_ERROR;
-        }
-        if (res != READ_RESULT_OK) {
-            return res;
-        }
-        res = process_gateway_message(conn, peer_out);
-        if (res != WRITE_RESULT_OK) {
-            return res;
-        }
-    }
-    gateway_log("no bytes left to handle for %s\n", conn->addr_str);
-    return READ_RESULT_OK;
-}
-
-static void closeClientError(gateway_connection_t *conn) {
-    if (conn->state != active)
-        return;
-    conn->state = closing_error;
-    struct timeval tv = { 10, 0 }; // e.g. 10s to drain/close
-    bufferevent_set_timeouts(conn->bev, &tv, &tv);
-}
-
-static void closeClientShutdown(gateway_connection_t *conn) {
-    if (conn->state != active)
-        return;
-    conn->state = closing_by_peer;
-    struct timeval tv = { 10, 0 }; // e.g. 10s to drain/close
-    bufferevent_set_timeouts(conn->bev, &tv, &tv);
-}
-
-static void check_client_state(gateway_connection_t *conn) {
-    if (!conn) {
-        return;
-    }
-    if (conn->state == active) {
+/* Destroys a closing connection once everything queued for it has been written. `conn` may be NULL. */
+static void finish_closing_if_flushed(gateway_connection_t *conn) {
+    if (conn == NULL || conn->state == connection_active) {
         return;
     }
     if (evbuffer_get_length(bufferevent_get_output(conn->bev)) != 0) {
         return;
     }
-    if (!gw_settings.cleartext_enabled) {
-        int done = drive_tls_shutdown(conn);
-        printf("write tls shutdown returned %d\n", done);
-        if (done == 1 || done == -1) {
-            closeClient(conn);
+    if (accept_ssl_ctx != NULL) {
+        const int shutdown_result = drive_tls_shutdown(conn);
+        log_verbose("tls shutdown for %s returned %d\n", conn->addr_str, shutdown_result);
+        if (shutdown_result == 0) {
+            return;
         }
-    } else {
-        closeClient(conn);
+    }
+    destroy_connection(conn);
+}
+
+/* Tells the server of a session that one of its clients is gone, so it can drop its adb connection. */
+static void notify_server_of_client_disconnect(const gateway_connection_t *client) {
+    gateway_connection_t *server = gateway_sessions_find_server(client->session_key);
+    if (server == NULL) {
+        log_verbose("client %s disconnected, no server found. not sending close msg\n", client->addr_str);
+        return;
+    }
+    log_verbose("found server %s for client %s, sending close message to server\n",
+                server->addr_str, client->addr_str);
+    const frame_header_t close_header = {
+        .type = frame_close,
+        .client_id = gateway_client_id(client),
+        .length = 0
+    };
+    unsigned char frame[FRAME_HEADER_SIZE];
+    protocol_write_frame_header(frame, &close_header);
+    if (evbuffer_add(bufferevent_get_output(server->bev), frame, FRAME_HEADER_SIZE) == 0) {
+        log_verbose("wrote %d bytes to server %s close client %s\n",
+                    FRAME_HEADER_SIZE, server->addr_str, client->addr_str);
     }
 }
 
+/****************** BUFFEREVENT CALLBACKS ******************/
+
 static void readcb(struct bufferevent *bev, void *ctx) {
-    int res;
+    (void) bev;
     gateway_connection_t *conn = ctx;
     gateway_connection_t *peer = NULL;
-    gateway_log("read bytes from %s\n", conn->addr_str);
-    if (conn->state == active) {
-        if (!has_conn_type(conn)) {
-            gateway_log("%s does not have a connection type\n", conn->addr_str);
-            res = read_conn_type(conn);
-            if (res == READ_RESULT_SHORT_READ)
-                return;
-            if (res == READ_RESULT_ERROR) {
-                closeClientError(conn);
-                return;
-            }
+    log_verbose("read bytes from %s\n", conn->addr_str);
+    if (conn->state == connection_active) {
+        enum relay_result result = establish_session(conn);
+        if (result == relay_need_more_data) {
+            return;
         }
-
-        if (!has_active_session(conn)) {
-            gateway_log("%s does not have an active session\n", conn->addr_str);
-            if (conn->type == gateway_client) {
-                res = read_session_key(conn);
-                if (res == READ_RESULT_SHORT_READ)
-                    return;
-                if (res == READ_RESULT_ERROR) {
-                    closeClientError(conn);
-                    return;
-                }
-            } else if (conn->type == gateway_server) {
-                unsigned char new_session_key[SESSION_KEY_SIZE];
-                gen_session_key(new_session_key, SESSION_KEY_SIZE);
-                res = send_session_key_response(conn, new_session_key);
-                if (res == WRITE_RESULT_ERROR) {
-                    closeClientError(conn);
-                    return;
-                }
-                memcpy(conn->session_key, new_session_key, SESSION_KEY_SIZE);
-            }
-        }
-
-        int new_result = 0;
-        if (conn->type == gateway_client) {
-            new_result = add_client(conn);
-        } else if (conn->type == gateway_server) {
-            new_result = add_server(conn);
-        } else {
-            gateway_log("Unknown connection type\n");
-            closeClientError(conn);
+        if (result == relay_error) {
+            start_closing(conn, connection_closing_after_error);
             return;
         }
 
-        if (new_result)
-            printConnections();
-
-        char session_key_str[(SESSION_KEY_SIZE * 2) + 1];
-        get_session_key_str(session_key_str, conn->session_key);
-        gateway_log("%s has session key %s\n", conn->addr_str, session_key_str);
-
-        res = process_gateway_frame(conn, &peer);
-
-        if (res == WRITE_RESULT_SHUTDOWN && peer) {
-            closeClientShutdown(peer);
+        result = relay_input(conn, &peer);
+        if (result == relay_close_peer && peer) {
+            start_closing(peer, connection_closing_by_peer);
         }
-
-        if (res == READ_RESULT_ERROR || res == WRITE_RESULT_ERROR) {
-            closeClientError(conn);
+        if (result == relay_error) {
+            start_closing(conn, connection_closing_after_error);
         }
     }
-    check_client_state(conn);
-    check_client_state(peer);
+    finish_closing_if_flushed(conn);
+    finish_closing_if_flushed(peer);
+}
+
+static void writecb(struct bufferevent *bev, void *ctx) {
+    (void) bev;
+    finish_closing_if_flushed(ctx);
+}
+
+/* Installed in place of writecb while this connection's full output buffer is holding up its peers. */
+static void drained_writecb(struct bufferevent *bev, void *ctx) {
+    gateway_connection_t *conn = ctx;
+    log_verbose("conn %s buffer drained\n", conn->addr_str);
+    bufferevent_setcb(bev, readcb, writecb, eventcb, ctx);
+    bufferevent_setwatermark(bev, EV_WRITE, 0, 0);
+
+    if (conn->role == role_server) {
+        gateway_sessions_resume_clients_of(conn);
+        return;
+    }
+    gateway_connection_t *server = gateway_sessions_find_server(conn->session_key);
+    if (server != NULL) {
+        log_verbose("re-enabling server %s for client %s\n", server->addr_str, conn->addr_str);
+        bufferevent_enable(server->bev, EV_READ);
+    }
 }
 
 static void eventcb(struct bufferevent *bev, short events, void *ctx) {
+    gateway_connection_t *conn = ctx;
     if (events & BEV_EVENT_ERROR) {
         if (errno)
             perror("Error from bufferevent");
     }
-    if (events & (BEV_EVENT_EOF | BEV_EVENT_ERROR | BEV_EVENT_TIMEOUT)) {
-        gateway_connection_t *conn = ctx;
-        if (ctx != NULL) {
-            gateway_log("error callback for %s\n", conn->addr_str);
-            if (bufferevent_openssl_get_ssl(bev)) {
-                unsigned long openssl_error = bufferevent_get_openssl_error(bev);
-                if (openssl_error) {
-                    gateway_log("%s connection error: %s\n", conn->addr_str, ERR_error_string(openssl_error, NULL));
-                }
-            }
-            if (conn->type == gateway_server) {
-                gateway_log("server %s disconnected\n", conn->addr_str);
-            } else if (conn->type == gateway_client && conn->state != closing_by_peer) {
-                gateway_log("client %s disconnected\n", conn->addr_str);
-                gateway_connection_t *server_peer = get_server_connection(conn->session_key);
-                if (server_peer != NULL) {
-                    gateway_log("found server %s for client %s, sending close message to server\n", server_peer->addr_str, conn->addr_str);
-                    uint32_t bevfd = bufferevent_getfd(conn->bev);
-                    unsigned char length[SERVER_FWD_LENGTH_SIZE] = {0};
-                    int server_close_size = SERVER_MSG_TYPE_SIZE + SERVER_MSG_FROM_SIZE + SERVER_FWD_LENGTH_SIZE;
-                    unsigned char server_close[server_close_size];
-                    memcpy(server_close, SERVER_CLOSE_MSG, SERVER_MSG_TYPE_SIZE);
-                    memcpy(&server_close[SERVER_MSG_TYPE_SIZE], &bevfd, SERVER_MSG_FROM_SIZE);
-                    memcpy(&server_close[SERVER_MSG_TYPE_SIZE + SERVER_MSG_FROM_SIZE], length,
-                           SERVER_FWD_LENGTH_SIZE);
-                    struct evbuffer *dst = bufferevent_get_output(server_peer->bev);
-                    int success = evbuffer_add(dst, server_close, server_close_size);
-                    if (success == 0) {
-                        gateway_log("wrote %d bytes to server %s close client %s\n", server_close_size, server_peer->addr_str, conn->addr_str);
-                    }
-                } else {
-                    gateway_log("client %s disconnected, no server found. not sending close msg\n", conn->addr_str);
-                }
-            }
-            if (closeClient(conn)) {
-                printConnections();
-            }
-        } else {
-            bufferevent_free(bev);
-        }
+    if (!(events & (BEV_EVENT_EOF | BEV_EVENT_ERROR | BEV_EVENT_TIMEOUT))) {
+        return;
+    }
+
+    log_verbose("error callback for %s\n", conn->addr_str);
+    tls_log_error(bev, conn->addr_str);
+    if (conn->role == role_server) {
+        log_verbose("server %s disconnected\n", conn->addr_str);
+    } else if (conn->role == role_client && conn->state != connection_closing_by_peer) {
+        log_verbose("client %s disconnected\n", conn->addr_str);
+        notify_server_of_client_disconnect(conn);
+    }
+    if (destroy_connection(conn)) {
+        gateway_sessions_print();
     }
 }
 
-
-
-static void writecb(struct bufferevent *bev, void *ctx) {
-    gateway_connection_t *conn = ctx;
-    check_client_state(conn);
-}
-
-static void drained_writecb(struct bufferevent *bev, void *ctx) {
-    gateway_connection_t *conn = ctx;
-    gateway_log("conn %s buffer drained\n", conn->addr_str);
-    /* this conn was choking the other side until output buffer drained.
-     * Now it seems drained. */
-    bufferevent_setcb(bev, readcb, writecb, eventcb, ctx);
-    bufferevent_setwatermark(bev, EV_WRITE, 0, 0);
-
-    if (conn->type == gateway_server) {
-        size_t chain;
-        HTNode* node;
-        HTNode* next;
-        for (chain = 0; chain < gateway_clients.capacity; ++chain) {
-            for (node = gateway_clients.nodes[chain]; node;) {
-                next = node->next;
-                gateway_connection_t *curr_conn = node->value;
-                gateway_log("re-enabling client %s for server %s\n", curr_conn->addr_str, conn->addr_str);
-                bufferevent_enable(curr_conn->bev, EV_READ);
-                node = next;
-            }
-        }
-    } else {
-        gateway_connection_t *peer = get_server_connection(conn->session_key);
-        if (peer != NULL) {
-            gateway_log("re-enabling server %s for client %s\n", peer->addr_str, conn->addr_str);
-            bufferevent_enable(peer->bev, EV_READ);
-        }
-    }
-}
+/****************** LISTENER ******************/
 
 static void accept_conn_cb(
         struct evconnlistener *listener,
@@ -758,57 +486,33 @@ static void accept_conn_cb(
         int socklen,
         void *ctx
 ) {
+    (void) ctx;
     struct event_base *base = evconnlistener_get_base(listener);
-    struct bufferevent *bev;
 
-    SSL_CTX *ssl_ctx = gw_settings.ssl_ctx;
-
-    if (ssl_ctx != NULL) {
-        SSL *ssl = SSL_new(ssl_ctx);
-
-        gateway_log("Created TLS object for connection\n");
-
-        if (ssl == NULL) {
-            perror("Failed to create new TLS structure");
-            return;
-        }
-
-        bev = bufferevent_openssl_socket_new(
-            base, fd, ssl, BUFFEREVENT_SSL_ACCEPTING, BEV_OPT_CLOSE_ON_FREE | BEV_OPT_DEFER_CALLBACKS);
-
-        if (!bev) {
-            perror("Failed to create TLS-enabled bufferevent");
-            return;
-        }
-
-    } else {
-        bev = bufferevent_socket_new(base, fd, BEV_OPT_CLOSE_ON_FREE);
-        if (!bev) {
-            perror("Failed to create bufferevent");
-            return;
-        }
+    int options = BEV_OPT_CLOSE_ON_FREE;
+    if (accept_ssl_ctx != NULL) {
+        options |= BEV_OPT_DEFER_CALLBACKS;
+    }
+    struct bufferevent *bev = tls_bufferevent_new(base, fd, accept_ssl_ctx, BUFFEREVENT_SSL_ACCEPTING, options);
+    if (!bev) {
+        return;
     }
 
     gateway_connection_t *conn = malloc(sizeof(gateway_connection_t));
-
+    memset(conn, 0, sizeof(gateway_connection_t));
     conn->bev = bev;
-    conn->type = unknown;
-    memcpy(conn->session_key, EMPTY_SESSION, SESSION_KEY_SIZE);
+    conn->role = role_unknown;
+    conn->state = connection_active;
     address_to_str(address, socklen, conn->addr_str, ADDRESS_STRING_SIZE);
-    conn->next = NULL;
-    conn->prev = NULL;
-    conn->state = active;
-    conn->current_message = NULL;
-    conn->current_message_sent = 0;
 
-    gateway_log("Got new connection from %s\n", conn->addr_str);
+    log_verbose("Got new connection from %s\n", conn->addr_str);
 
     bufferevent_setcb(bev, readcb, writecb, eventcb, conn);
     bufferevent_enable(bev, EV_READ | EV_WRITE);
 }
 
-static void accept_error_cb(struct evconnlistener *listener, void *ctx)
-{
+static void accept_error_cb(struct evconnlistener *listener, void *ctx) {
+    (void) ctx;
     struct event_base *base = evconnlistener_get_base(listener);
     int err = EVUTIL_SOCKET_ERROR();
     fprintf(stderr, "Got an error %d (%s) on the listener. "
@@ -817,79 +521,41 @@ static void accept_error_cb(struct evconnlistener *listener, void *ctx)
     event_base_loopexit(base, NULL);
 }
 
-static int configure_ssl_ctx(gateway_config_t *config, SSL_CTX *ssl_ctx) {
-    SSL_load_error_strings();
-    OpenSSL_add_ssl_algorithms();
-
-    SSL_CTX_set_min_proto_version(ssl_ctx, TLS1_3_VERSION);
-
-    SSL_CTX_set_options(ssl_ctx, SSL_OP_NO_TLSv1_2);
-    SSL_CTX_set_options(ssl_ctx, SSL_OP_NO_TLSv1_1);
-
-    char cert_path[config->cert_path_len + 1];
-    char key_path[config->key_path_len + 1];
-
-    memcpy(cert_path, config->cert_path, config->cert_path_len);
-    cert_path[config->cert_path_len] = '\0';
-    memcpy(key_path, config->key_path, config->key_path_len);
-    key_path[config->key_path_len] = '\0';
-
-    if (config->enable_verbose) {
-        char current_wd[MAX_FILE_PATH];
-        getcwd(current_wd, sizeof(current_wd));
-        printf("Loading cert from path: %s\n", cert_path);
-        printf("Loading key from path: %s\n", key_path);
-        printf("Current working directory: %s\n", current_wd);
+/* Returns 0 on success, otherwise the exit code to stop with. */
+static int setup_tls(const gateway_config_t *config) {
+    char current_wd[MAX_FILE_PATH];
+    log_verbose("Loading cert from path: %s\n", config->cert_path);
+    log_verbose("Loading key from path: %s\n", config->key_path);
+    if (getcwd(current_wd, sizeof(current_wd)) != NULL) {
+        log_verbose("Current working directory: %s\n", current_wd);
     }
 
-    if (SSL_CTX_use_certificate_chain_file(ssl_ctx, cert_path) != 1) {
-        SSL_CTX_free(ssl_ctx);
-        return 1;
+    enum tls_context_error error;
+    accept_ssl_ctx = tls_create_accept_context(config->cert_path, config->key_path, &error);
+    switch (error) {
+        case tls_context_ok:
+            return 0;
+        case tls_context_create_failed:
+            fprintf(stderr, "Could not create TLS context\n");
+            return 1;
+        default:
+            fprintf(stderr, "Could not configure TLS context: ");
+            printf("%s\n", tls_context_error_to_string(error));
+            /* the exit code tells the three configuration problems apart */
+            return error;
     }
-    if (SSL_CTX_use_PrivateKey_file(ssl_ctx, key_path, SSL_FILETYPE_PEM) != 1) {
-        SSL_CTX_free(ssl_ctx);
-        return 2;
-    }
-    if (SSL_CTX_check_private_key(ssl_ctx) != 1) {
-        SSL_CTX_free(ssl_ctx);
-        return 3;
-    }
-
-    return 0;
 }
 
-int start_gateway(gateway_config_t *config) {
+int start_gateway(const gateway_config_t *config) {
     printf("Running in gateway mode\n");
     struct evconnlistener *listener;
     struct sockaddr_in6 sin;
     struct event_base *base;
-    SSL_CTX *ssl_ctx = NULL;
 
     if (!config->enable_cleartext) {
-        ssl_ctx = SSL_CTX_new(TLS_server_method());
-        if (!ssl_ctx) {
-            fprintf(stderr, "Could not create TLS context\n");
-            return 1;
-        }
-
-        int result = configure_ssl_ctx(config, ssl_ctx);
-        if (result > 0) {
-            fprintf(stderr, "Could not configure TLS context: ");
-            switch (result) {
-                case 1:
-                    printf("Problem loading TLS certificate file\n");
-                    break;
-                case 2:
-                    printf("Problem loading TLS key file\n");
-                    break;
-                case 3:
-                    printf("Private key check failed\n");
-                    break;
-                default:
-                    printf("Unknown error\n");
-                    break;
-            }
-            return result;
+        int exit_code = setup_tls(config);
+        if (exit_code != 0) {
+            return exit_code;
         }
     }
 
@@ -899,25 +565,14 @@ int start_gateway(gateway_config_t *config) {
         return 1;
     }
 
-    ht_setup(&gateway_clients,
-             sizeof(unsigned char[SESSION_KEY_SIZE]),
-             sizeof(gateway_connection_ref_t), 0);
-
-    ht_setup(&gateway_servers,
-             sizeof(unsigned char[SESSION_KEY_SIZE]),
-             sizeof(gateway_connection_ref_t), 0);
-
-
-    gw_settings.ssl_ctx = ssl_ctx;
-    gw_settings.cleartext_enabled = config->enable_cleartext;
-    gw_settings.verbose_enabled = config->enable_verbose;
+    gateway_sessions_init();
 
     memset(&sin, 0, sizeof(sin));
     sin.sin6_family = AF_INET6;
     /* Listen on the given port, on :: */
     sin.sin6_port = htons(config->port);
     listener = evconnlistener_new_bind(base, accept_conn_cb, NULL,
-                                       LEV_OPT_CLOSE_ON_FREE | LEV_OPT_REUSEABLE, 8192,
+                                       LEV_OPT_CLOSE_ON_FREE | LEV_OPT_REUSEABLE, LISTEN_BACKLOG,
                                        (struct sockaddr *) &sin, sizeof(sin));
     if (!listener) {
         perror("Couldn't create listener");

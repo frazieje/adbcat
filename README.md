@@ -80,3 +80,39 @@ Running in client mode
 Connected to gateway at adbcat.example.com
 adbcat sharing local adb commands to 91a8544851cadb10869f61b069bd409a
 ```
+
+## Building
+
+adbcat needs CMake, pkg-config, libevent (with OpenSSL support) and OpenSSL. On Linux it also needs libbsd.
+
+```shell
+# Debian / Ubuntu
+$ sudo apt-get install cmake pkg-config libevent-dev libssl-dev libbsd-dev
+# macOS
+$ brew install cmake pkg-config libevent openssl
+
+$ cmake -B build && cmake --build build
+```
+
+## Testing
+
+The end-to-end tests start a real gateway, server and client on loopback, with an echo service standing in for
+the adb server:
+
+```shell
+$ ADBCAT_BIN=build/adbcat python3 tests/e2e_test.py
+```
+
+## Source layout
+
+| File | What it does |
+| --- | --- |
+| `src/main.c` | command line parsing, picks the mode |
+| `src/gateway.c` | gateway: handshake, relaying frames between servers and clients, connection teardown |
+| `src/gateway_sessions.c` | gateway: which servers and clients are connected under which session key |
+| `src/server.c` | server: one gateway connection, fanned out to one adb server connection per remote client |
+| `src/client.c` | client: local listener, one gateway connection per local adb connection |
+| `src/protocol.c` | the wire format shared by all three (documented in `src/protocol.h`) |
+| `src/tls.c` | TLS contexts and TLS-or-cleartext connections |
+| `src/log.c` | verbose (`-v`) logging |
+| `src/hashtable.c` | vendored hash table |

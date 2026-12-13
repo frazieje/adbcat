@@ -3,35 +3,31 @@ project(adbcat C)
 
 set(CMAKE_C_STANDARD 11)
 
-find_package(PkgConfig QUIET)
-if (PKG_CONFIG_FOUND)
-    pkg_search_module(LIBEVENT libevent)
-    if (LIBEVENT_FOUND)
-        message(STATUS "Found libevent ${LIBEVENT_FOUND}")
-        message(STATUS "libevent inc : ${LIBEVENT_INCLUDE_DIRS}")
-        message(STATUS "libevent lib : ${LIBEVENT_LIBRARIES}")
-        message(STATUS "libevent tls : ${LIBEVENT_OPENSSL_LIBRARIES}")
-    endif()
-endif()
-
-set(LIBEVENT_STATIC_LINK TRUE)
-
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(LIBEVENT REQUIRED libevent libevent_openssl)
 find_package(OpenSSL REQUIRED)
 
 add_executable(${PROJECT_NAME}
-        gateway.c
-        utils.c
-        hashtable.c
-        client.c
-        server.c
-        main.c)
+        src/client.c
+        src/gateway.c
+        src/gateway_sessions.c
+        src/hashtable.c
+        src/log.c
+        src/main.c
+        src/protocol.c
+        src/server.c
+        src/tls.c
+        src/utils.c)
 
-target_link_directories(${PROJECT_NAME} PUBLIC ${LIBEVENT_INCLUDE_DIRS}/../lib)
+target_compile_definitions(${PROJECT_NAME} PRIVATE _DEFAULT_SOURCE)
+target_include_directories(${PROJECT_NAME} PRIVATE ${LIBEVENT_INCLUDE_DIRS} ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_directories(${PROJECT_NAME} PRIVATE ${LIBEVENT_LIBRARY_DIRS})
+target_compile_options(${PROJECT_NAME} PRIVATE -Wall -Wextra)
 
-target_include_directories(${PROJECT_NAME} PRIVATE ${LIBEVENT_INCLUDE_DIRS} ${CMAKE_CURRENT_SOURCE_DIR})
 if (LINUX)
+    # arc4random lives in libbsd on older glibc
     set(ADDL_LIBS "bsd")
 else()
     set(ADDL_LIBS "")
 endif()
-target_link_libraries(${PROJECT_NAME} PUBLIC ${LIBEVENT_OPENSSL_LIBRARIES} event_openssl event ${ADDL_LIBS} OpenSSL::SSL OpenSSL::Crypto)
+target_link_libraries(${PROJECT_NAME} PRIVATE ${LIBEVENT_LIBRARIES} ${ADDL_LIBS} OpenSSL::SSL OpenSSL::Crypto)
