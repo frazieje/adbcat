@@ -418,9 +418,6 @@ static void gateway_readcb(struct bufferevent *bev, void *ctx) {
 static void gateway_eventcb(struct bufferevent *bev, short what, void *ctx) {
     (void) ctx;
     if (what & BEV_EVENT_CONNECTED) {
-        unsigned char hello[SERVER_HELLO_SIZE];
-        protocol_write_server_hello(hello);
-        evbuffer_add(bufferevent_get_output(bev), hello, SERVER_HELLO_SIZE);
         log_verbose("connected to the gateway\n");
     }
     if (what & (BEV_EVENT_EOF | BEV_EVENT_ERROR)) {
@@ -465,6 +462,13 @@ static struct addrinfo *find_adb_server(int port) {
 static struct bufferevent *connect_to_gateway(SSL_CTX *ssl_ctx, const server_config_t *config) {
     struct bufferevent *gateway_bev = tls_bufferevent_connect(server.base, ssl_ctx, config->gateway_host);
     if (gateway_bev == NULL) {
+        return NULL;
+    }
+    /* queued now so that it is the first thing written once the connection is up */
+    unsigned char hello[SERVER_HELLO_SIZE];
+    protocol_write_server_hello(hello);
+    if (evbuffer_add(bufferevent_get_output(gateway_bev), hello, SERVER_HELLO_SIZE) != 0) {
+        bufferevent_free(gateway_bev);
         return NULL;
     }
     bufferevent_setcb(gateway_bev, gateway_readcb, gateway_writecb, gateway_eventcb, NULL);

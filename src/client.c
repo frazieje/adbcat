@@ -139,10 +139,6 @@ static void eventcb(struct bufferevent *bev, short what, void *ctx) {
     const int is_gateway = bev == tunnel->gateway_bev;
 
     if ((what & BEV_EVENT_CONNECTED) && is_gateway) {
-        /* adb data may already be queued; the hello has to go out ahead of it */
-        unsigned char hello[CLIENT_HELLO_SIZE];
-        protocol_write_client_hello(hello, client.session_key);
-        evbuffer_prepend(bufferevent_get_output(bev), hello, CLIENT_HELLO_SIZE);
         tunnel->gateway_connected = 1;
     }
 
@@ -180,6 +176,19 @@ static void accept_conn_cb(
     }
     tunnel->gateway_bev = tls_bufferevent_connect(base, client.ssl_ctx, client.gateway_host);
     if (tunnel->gateway_bev == NULL) {
+        bufferevent_free(tunnel->local_bev);
+        free(tunnel);
+        return;
+    }
+
+    /*
+     * The hello is queued before anything else can be: libevent may start writing out the buffer as soon as
+     * the connection is up, before any callback of ours gets to run.
+     */
+    unsigned char hello[CLIENT_HELLO_SIZE];
+    protocol_write_client_hello(hello, client.session_key);
+    if (evbuffer_add(bufferevent_get_output(tunnel->gateway_bev), hello, CLIENT_HELLO_SIZE) != 0) {
+        bufferevent_free(tunnel->gateway_bev);
         bufferevent_free(tunnel->local_bev);
         free(tunnel);
         return;

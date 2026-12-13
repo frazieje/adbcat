@@ -37,11 +37,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
-        run: brew install libevent openssl@3 pkg-config
+        run: brew install libevent pkg-config
       - name: Build
         run: |
-          export PKG_CONFIG_PATH="$(brew --prefix openssl@3)/lib/pkgconfig:$(brew --prefix libevent)/lib/pkgconfig"
-          cmake -B build -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" \
+          # adbcat has to link the same OpenSSL that libevent was built against
+          openssl_prefix="$(otool -L "$(brew --prefix libevent)/lib/libevent_openssl.dylib" \
+            | awk '/libssl/ { sub(/\/lib\/libssl.*/, "", $1); print $1 }')"
+          echo "libevent uses the OpenSSL at $openssl_prefix"
+          export PKG_CONFIG_PATH="$openssl_prefix/lib/pkgconfig:$(brew --prefix libevent)/lib/pkgconfig"
+          cmake -B build -DOPENSSL_ROOT_DIR="$openssl_prefix" \
             "-DCMAKE_C_FLAGS=-fsanitize=address,undefined -fno-omit-frame-pointer" \
             -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
           cmake --build build

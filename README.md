@@ -103,9 +103,17 @@ adbcat needs CMake, pkg-config, libevent (with OpenSSL support) and OpenSSL.
 # Debian / Ubuntu
 $ sudo apt-get install cmake pkg-config libevent-dev libssl-dev
 # macOS
-$ brew install cmake pkg-config libevent openssl
+$ brew install cmake pkg-config libevent
 
 $ cmake -B build && cmake --build build
+```
+
+adbcat has to be linked against the same OpenSSL that libevent was built with; mixing two versions crashes on
+the first TLS connection. With Homebrew, where OpenSSL is not on the default search path, point CMake at the one
+libevent uses (`brew deps libevent` names it):
+
+```shell
+$ cmake -B build -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
 ```
 
 ## Testing

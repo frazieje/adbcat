@@ -853,6 +853,71 @@ class ServerProtocolTests(RelayTestCase):
         self.assertIn("Unexpected response from the gateway", self.server.output())
 
 
+class ClientProtocolTests(RelayTestCase):
+    """Runs the client against a scripted gateway."""
+
+    SESSION_KEY = bytes(range(16, 32))
+
+    def setUp(self):
+        super().setUp()
+        self.listener = socket.create_server(("127.0.0.1", 0), backlog=64)
+        self.addCleanup(self.listener.close)
+        self.listener.settimeout(IO_TIMEOUT)
+        self.relay.gateway_host = "127.0.0.1"
+        self.relay.gateway_port = self.listener.getsockname()[1]
+        self.relay.start_client(session_key=self.SESSION_KEY.hex())
+        # the client probes the gateway with a throwaway connection first
+        probe, _ = self.listener.accept()
+        probe.close()
+
+    def test_hello_always_precedes_data(self):
+        # Data written the instant the local connection is up must not
+        # overtake the hello on the gateway connection.
+        for i in range(40):
+            payload = f"payload-{i}".encode()
+            with self.relay.connect() as local:
+                local.sendall(payload)
+                conn, _ = self.listener.accept()
+                with conn:
+                    conn.settimeout(IO_TIMEOUT)
+                    self.assertEqual(recv_exact(conn, 30 + len(payload)),
+                                     MAGIC + b"CLIENT" + self.SESSION_KEY + payload,
+                                     self.relay.dump())
+
+    def test_gateway_bytes_reach_the_local_connection(self):
+        with self.relay.connect() as local:
+            conn, _ = self.listener.accept()
+            with conn:
+                conn.settimeout(IO_TIMEOUT)
+                recv_exact(conn, 30)
+                conn.sendall(b"from the far side")
+                self.assertEqual(recv_exact(local, 17), b"from the far side")
+
+    def test_gateway_close_closes_the_local_connection_after_delivering(self):
+        with self.relay.connect() as local:
+            conn, _ = self.listener.accept()
+            conn.settimeout(IO_TIMEOUT)
+            recv_exact(conn, 30)
+            blob = os.urandom(2 * 1024 * 1024)
+            conn.sendall(blob)
+            conn.close()
+            self.assertEqual(recv_exact(local, len(blob)), blob)
+            self.assertEqual(local.recv(10), b"")
+        self.assert_all_alive()
+
+    def test_local_close_closes_the_gateway_connection_after_delivering(self):
+        local = self.relay.connect()
+        conn, _ = self.listener.accept()
+        with conn:
+            conn.settimeout(IO_TIMEOUT)
+            blob = os.urandom(2 * 1024 * 1024)
+            local.sendall(blob)
+            local.close()
+            self.assertEqual(recv_exact(conn, 30 + len(blob))[30:], blob)
+            self.assertEqual(conn.recv(10), b"")
+        self.assert_all_alive()
+
+
 class TlsRelayTests(RelayTestCase):
     cleartext = False
 
