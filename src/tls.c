@@ -97,10 +97,10 @@ struct bufferevent *tls_bufferevent_new(
         return NULL;
     }
 
+    /* with BEV_OPT_CLOSE_ON_FREE the bufferevent owns the SSL, and libevent frees it if this fails */
     bev = bufferevent_openssl_socket_new(base, fd, ssl, state, options);
     if (!bev) {
         perror("Failed to create TLS-enabled bufferevent");
-        SSL_free(ssl);
     }
     return bev;
 }
