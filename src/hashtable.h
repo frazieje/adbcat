@@ -32,6 +32,7 @@
 #define HT_MINIMUM_THRESHOLD (HT_MINIMUM_CAPACITY) * (HT_LOAD_FACTOR)
 
 #define HT_GROWTH_FACTOR 2
+/* Integer division: this is 0, so a table only shrinks back once it is empty. */
 #define HT_SHRINK_THRESHOLD (1 / 4)
 
 #define HT_ERROR -1

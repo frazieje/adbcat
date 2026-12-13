@@ -324,7 +324,7 @@ size_t _ht_default_hash(void* raw_key, size_t key_size) {
     // sstp://www.cse.yorku.ca/~oz/hash.ssml
     size_t byte;
     size_t hash = 5381;
-    char* key = raw_key;
+    unsigned char* key = raw_key;
 
     for (byte = 0; byte < key_size; ++byte) {
         // (hash << 5) + hash = hash * 33
@@ -368,9 +368,12 @@ _ht_create_node(HashTable* table, void* key, void* value, HTNode* next) {
         return NULL;
     }
     if ((node->key = malloc(table->key_size)) == NULL) {
+        free(node);
         return NULL;
     }
     if ((node->value = malloc(table->value_size)) == NULL) {
+        free(node->key);
+        free(node);
         return NULL;
     }
 
@@ -382,8 +385,13 @@ _ht_create_node(HashTable* table, void* key, void* value, HTNode* next) {
 }
 
 int _ht_push_front(HashTable* table, size_t index, void* key, void* value) {
-    table->nodes[index] = _ht_create_node(table, key, value, table->nodes[index]);
-    return table->nodes[index] == NULL ? HT_ERROR : HT_SUCCESS;
+    HTNode* node = _ht_create_node(table, key, value, table->nodes[index]);
+    if (node == NULL) {
+        /* leave the existing chain in place */
+        return HT_ERROR;
+    }
+    table->nodes[index] = node;
+    return HT_SUCCESS;
 }
 
 void _ht_destroy_node(HTNode* node) {
