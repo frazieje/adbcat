@@ -40,6 +40,10 @@ List of devices attached
 9A251F38298E9	device
 ```
 
+The client listens on `127.0.0.1:5038` by default, so that it does not get in the way of an adb server running
+on the same machine. Point adb at it with `adb -P 5038 devices`, or start the client with `-p 5037` if nothing
+else is using that port.
+
 ## How does it work?
 
 adbcat works by relaying data between the sharing (server) machine and the remote (client) machine through an adbcat
@@ -81,17 +85,35 @@ Connected to gateway at adbcat.example.com
 adbcat sharing local adb commands to 91a8544851cadb10869f61b069bd409a
 ```
 
+## Security
+
+- The session key is the only credential: anyone who has it can use the shared adb server for as long as the
+  sharing side is running. Send it over a channel you trust. A new key is issued every time sharing starts.
+- Servers and clients talk to the gateway over TLS 1.3 and check that its certificate is valid for the host
+  name given with `-h`. `-c` turns TLS off on all three and is only meant for testing.
+- The gateway relays the adb stream and can read it. Only use a gateway you trust.
+- The client only listens on the loopback interface. Anything that can connect to that port is talking to the
+  remote adb server.
+
 ## Building
 
-adbcat needs CMake, pkg-config, libevent (with OpenSSL support) and OpenSSL. On Linux it also needs libbsd.
+adbcat needs CMake, pkg-config, libevent (with OpenSSL support) and OpenSSL.
 
 ```shell
 # Debian / Ubuntu
-$ sudo apt-get install cmake pkg-config libevent-dev libssl-dev libbsd-dev
+$ sudo apt-get install cmake pkg-config libevent-dev libssl-dev
 # macOS
-$ brew install cmake pkg-config libevent openssl
+$ brew install cmake pkg-config libevent
 
 $ cmake -B build && cmake --build build
+```
+
+adbcat has to be linked against the same OpenSSL that libevent was built with; mixing two versions crashes on
+the first TLS connection. With Homebrew, where OpenSSL is not on the default search path, point CMake at the one
+libevent uses (`brew deps libevent` names it):
+
+```shell
+$ cmake -B build -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@4)"
 ```
 
 ## Testing

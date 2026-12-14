@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: release
+            cmake_args: -DCMAKE_BUILD_TYPE=Release
+          - name: sanitizers
+            cmake_args: >-
+              -DCMAKE_BUILD_TYPE=Debug
+              "-DCMAKE_C_FLAGS=-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          # third-party package sources on the runner image are sometimes unreachable; ours are not among them
+          sudo apt-get update || true
+          sudo apt-get install -y cmake pkg-config libevent-dev libssl-dev
+      - name: Build
+        run: cmake -B build ${{ matrix.cmake_args }} -DCMAKE_COMPILE_WARNING_AS_ERROR=ON && cmake --build build
+      - name: Test
+        run: ADBCAT_BIN=build/adbcat python3 tests/e2e_test.py -v
+
+  macos:
+    name: macOS (sanitizers)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: brew install libevent pkg-config
+      - name: Build
+        run: |
+          # adbcat has to link the same OpenSSL that libevent was built against
+          openssl_prefix="$(otool -L "$(brew --prefix libevent)/lib/libevent_openssl.dylib" \
+            | awk '/libssl/ { sub(/\/lib\/libssl.*/, "", $1); print $1 }')"
+          echo "libevent uses the OpenSSL at $openssl_prefix"
+          export PKG_CONFIG_PATH="$openssl_prefix/lib/pkgconfig:$(brew --prefix libevent)/lib/pkgconfig"
+          cmake -B build -DOPENSSL_ROOT_DIR="$openssl_prefix" \
+            "-DCMAKE_C_FLAGS=-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+          cmake --build build
+      - name: Test
+        run: ADBCAT_BIN=build/adbcat python3 tests/e2e_test.py -v
+
+  docker:
+    name: Docker image
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: docker build -t adbcat .
+      - name: Smoke test
+        run: |
+          docker run -d --name gateway adbcat -c gateway
+          sleep 2
+          docker logs gateway | tee gateway.log
+          grep -q "Listening on" gateway.log
+          test "$(docker inspect -f '{{.State.Running}}' gateway)" = true

@@ -36,21 +36,35 @@ SSL_CTX *tls_create_accept_context(const char *cert_path, const char *key_path, 
 const char *tls_context_error_to_string(enum tls_context_error error);
 
 /**
- * Creates a socket bufferevent that speaks TLS when `ssl_ctx` is given and cleartext when it is NULL.
+ * Creates a bufferevent for an accepted socket. It speaks TLS when `ssl_ctx` is given and cleartext when it is
+ * NULL. Takes ownership of `fd` only on success.
  *
- * @param fd an existing socket, or -1 to connect later with bufferevent_socket_connect()
- * @param state BUFFEREVENT_SSL_ACCEPTING or BUFFEREVENT_SSL_CONNECTING; ignored for cleartext
  * @return NULL on failure, after reporting the reason on stderr
  */
-struct bufferevent *tls_bufferevent_new(
-        struct event_base *base,
-        evutil_socket_t fd,
-        SSL_CTX *ssl_ctx,
-        enum bufferevent_ssl_state state,
-        int options
-);
+struct bufferevent *tls_bufferevent_accept(struct event_base *base, evutil_socket_t fd, SSL_CTX *ssl_ctx);
 
-/** Logs the pending OpenSSL error of a TLS bufferevent, if there is one. */
-void tls_log_error(struct bufferevent *bev, const char *description);
+/**
+ * Creates a bufferevent that is ready for bufferevent_socket_connect(). It speaks TLS when `ssl_ctx` is given
+ * and cleartext when it is NULL.
+ *
+ * @param hostname the name (or IP address) the peer's certificate has to be valid for; ignored for cleartext
+ * @return NULL on failure, after reporting the reason on stderr
+ */
+struct bufferevent *tls_bufferevent_connect(struct event_base *base, SSL_CTX *ssl_ctx, const char *hostname);
+
+/**
+ * Tells the peer that no more data will follow (TLS close_notify, then a TCP FIN). Everything written to the
+ * bufferevent must already have been flushed. The bufferevent can still be read from afterwards.
+ */
+void tls_bufferevent_shutdown_write(struct bufferevent *bev);
+
+/** Sends a TLS close_notify if the bufferevent speaks TLS, then frees it. */
+void tls_bufferevent_free(struct bufferevent *bev);
+
+/**
+ * Describes why a bufferevent reported BEV_EVENT_ERROR: the pending TLS error if there is one, otherwise the
+ * socket error. `buffer` is always NUL terminated.
+ */
+void tls_describe_error(struct bufferevent *bev, char *buffer, size_t buffer_size);
 
 #endif //ADBCAT_TLS_H

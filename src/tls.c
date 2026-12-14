@@ -1,22 +1,22 @@
 #include "tls.h"
 #include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <event2/util.h>
 #include <openssl/err.h>
-#include "log.h"
+#include <openssl/x509v3.h>
+
+#define BUFFEREVENT_OPTIONS (BEV_OPT_CLOSE_ON_FREE | BEV_OPT_DEFER_CALLBACKS)
 
 static SSL_CTX *create_tls13_context(const SSL_METHOD *method) {
     SSL_CTX *ssl_ctx = SSL_CTX_new(method);
     if (!ssl_ctx) {
         return NULL;
     }
-
-    SSL_load_error_strings();
-    OpenSSL_add_ssl_algorithms();
-
-    SSL_CTX_set_min_proto_version(ssl_ctx, TLS1_3_VERSION);
-
-    SSL_CTX_set_options(ssl_ctx, SSL_OP_NO_TLSv1_2);
-    SSL_CTX_set_options(ssl_ctx, SSL_OP_NO_TLSv1_1);
-
+    if (SSL_CTX_set_min_proto_version(ssl_ctx, TLS1_3_VERSION) != 1) {
+        SSL_CTX_free(ssl_ctx);
+        return NULL;
+    }
     return ssl_ctx;
 }
 
@@ -74,43 +74,134 @@ const char *tls_context_error_to_string(enum tls_context_error error) {
     }
 }
 
-struct bufferevent *tls_bufferevent_new(
+static void report_openssl_failure(const char *what) {
+    char reason[256];
+    ERR_error_string_n(ERR_get_error(), reason, sizeof(reason));
+    fprintf(stderr, "%s: %s\n", what, reason);
+}
+
+/* Makes the handshake fail unless the peer's certificate is valid for `hostname`. */
+static int require_certificate_for(SSL *ssl, const char *hostname) {
+    X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+    /* Certificates name IP addresses and DNS names differently, and SNI is only defined for DNS names. */
+    if (X509_VERIFY_PARAM_set1_ip_asc(param, hostname) == 1) {
+        return 1;
+    }
+    ERR_clear_error();
+    X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+#if OPENSSL_VERSION_MAJOR >= 4
+    const int name_set = SSL_set1_dnsname(ssl, hostname);
+#else
+    const int name_set = SSL_set1_host(ssl, hostname);
+#endif
+    return name_set == 1 && SSL_set_tlsext_host_name(ssl, hostname) == 1;
+}
+
+static struct bufferevent *wrap_ssl(
         struct event_base *base,
         evutil_socket_t fd,
-        SSL_CTX *ssl_ctx,
-        enum bufferevent_ssl_state state,
-        int options
+        SSL *ssl,
+        enum bufferevent_ssl_state state
 ) {
-    struct bufferevent *bev;
-
-    if (ssl_ctx == NULL) {
-        bev = bufferevent_socket_new(base, fd, options);
-        if (!bev) {
-            perror("Failed to create bufferevent");
-        }
-        return bev;
-    }
-
-    SSL *ssl = SSL_new(ssl_ctx);
-    if (ssl == NULL) {
-        perror("Failed to create new TLS structure");
-        return NULL;
-    }
-
-    /* with BEV_OPT_CLOSE_ON_FREE the bufferevent owns the SSL, and libevent frees it if this fails */
-    bev = bufferevent_openssl_socket_new(base, fd, ssl, state, options);
+    /*
+     * The bufferevent takes ownership of the SSL. libevent frees it when creation fails, too, but leaves the
+     * socket open.
+     */
+    struct bufferevent *bev = bufferevent_openssl_socket_new(base, fd, ssl, state, BUFFEREVENT_OPTIONS);
     if (!bev) {
-        perror("Failed to create TLS-enabled bufferevent");
+        fprintf(stderr, "Failed to create TLS-enabled bufferevent\n");
     }
     return bev;
 }
 
-void tls_log_error(struct bufferevent *bev, const char *description) {
-    if (!bufferevent_openssl_get_ssl(bev)) {
+static struct bufferevent *new_cleartext(struct event_base *base, evutil_socket_t fd) {
+    struct bufferevent *bev = bufferevent_socket_new(base, fd, BUFFEREVENT_OPTIONS);
+    if (!bev) {
+        fprintf(stderr, "Failed to create bufferevent\n");
+    }
+    return bev;
+}
+
+struct bufferevent *tls_bufferevent_accept(struct event_base *base, evutil_socket_t fd, SSL_CTX *ssl_ctx) {
+    if (ssl_ctx == NULL) {
+        return new_cleartext(base, fd);
+    }
+    SSL *ssl = SSL_new(ssl_ctx);
+    if (ssl == NULL) {
+        report_openssl_failure("Failed to create new TLS structure");
+        return NULL;
+    }
+    return wrap_ssl(base, fd, ssl, BUFFEREVENT_SSL_ACCEPTING);
+}
+
+struct bufferevent *tls_bufferevent_connect(struct event_base *base, SSL_CTX *ssl_ctx, const char *hostname) {
+    if (ssl_ctx == NULL) {
+        return new_cleartext(base, -1);
+    }
+    SSL *ssl = SSL_new(ssl_ctx);
+    if (ssl == NULL) {
+        report_openssl_failure("Failed to create new TLS structure");
+        return NULL;
+    }
+    if (!require_certificate_for(ssl, hostname)) {
+        report_openssl_failure("Failed to set the expected gateway host name");
+        SSL_free(ssl);
+        return NULL;
+    }
+    return wrap_ssl(base, -1, ssl, BUFFEREVENT_SSL_CONNECTING);
+}
+
+static void send_close_notify(struct bufferevent *bev) {
+    SSL *ssl = bufferevent_openssl_get_ssl(bev);
+    if (ssl == NULL || !SSL_is_init_finished(ssl)) {
         return;
     }
-    unsigned long openssl_error = bufferevent_get_openssl_error(bev);
-    if (openssl_error) {
-        log_verbose("%s connection error: %s\n", description, ERR_error_string(openssl_error, NULL));
+    /*
+     * One call sends our close_notify. We do not wait for the peer's: marking it as received keeps OpenSSL
+     * from treating the missing reply as an error.
+     */
+    SSL_set_shutdown(ssl, SSL_get_shutdown(ssl) | SSL_RECEIVED_SHUTDOWN);
+    SSL_shutdown(ssl);
+    ERR_clear_error();
+}
+
+void tls_bufferevent_shutdown_write(struct bufferevent *bev) {
+    SSL *ssl = bufferevent_openssl_get_ssl(bev);
+    if (ssl != NULL && SSL_is_init_finished(ssl)) {
+        /* Unlike send_close_notify() the peer's close_notify is still wanted, it is how its EOF arrives. */
+        SSL_shutdown(ssl);
+        ERR_clear_error();
     }
+    evutil_socket_t fd = bufferevent_getfd(bev);
+    if (fd != EVUTIL_INVALID_SOCKET) {
+        shutdown(fd, SHUT_WR);
+    }
+}
+
+void tls_bufferevent_free(struct bufferevent *bev) {
+    send_close_notify(bev);
+    bufferevent_free(bev);
+}
+
+void tls_describe_error(struct bufferevent *bev, char *buffer, size_t buffer_size) {
+    unsigned long openssl_error = 0;
+    if (bufferevent_openssl_get_ssl(bev)) {
+        /* drain the queue: the first entry is the most specific one */
+        unsigned long next = bufferevent_get_openssl_error(bev);
+        openssl_error = next;
+        while (next) {
+            next = bufferevent_get_openssl_error(bev);
+        }
+    }
+    if (openssl_error) {
+        ERR_error_string_n(openssl_error, buffer, buffer_size);
+        return;
+    }
+    int socket_error = bufferevent_socket_get_dns_error(bev);
+    if (socket_error) {
+        snprintf(buffer, buffer_size, "%s", evutil_gai_strerror(socket_error));
+        return;
+    }
+    socket_error = EVUTIL_SOCKET_ERROR();
+    snprintf(buffer, buffer_size, "%s", socket_error ? evutil_socket_error_to_string(socket_error) : "connection closed");
 }
