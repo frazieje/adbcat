@@ -2,8 +2,7 @@
 #define ADBCAT_UTILS_H
 
 #include <stddef.h>
-#include <netdb.h>
-#include <netinet/in.h>
+#include "platform.h"
 
 #define MIN(x, y) (((x) < (y)) ? (x) : (y))
 

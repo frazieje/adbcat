@@ -116,6 +116,16 @@ libevent uses (`brew deps libevent` names it):
 $ cmake -B build -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@4)"
 ```
 
+On Windows, build with MinGW-w64 from an [MSYS2](https://www.msys2.org) UCRT64 shell (MSVC is not supported):
+
+```shell
+$ pacman -S mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,pkgconf,libevent,openssl}
+$ cmake -B build -G Ninja && cmake --build build
+```
+
+`build/adbcat.exe` needs the libevent and OpenSSL DLLs from `/ucrt64/bin` next to it, or on `PATH`, to run
+outside that shell. It trusts the certificates in the Windows certificate store.
+
 ## Testing
 
 The end-to-end tests start a real gateway, server and client on loopback, with an echo service standing in for
@@ -130,6 +140,7 @@ $ ADBCAT_BIN=build/adbcat python3 tests/e2e_test.py
 | File | What it does |
 | --- | --- |
 | `src/main.c` | command line parsing, picks the mode |
+| `src/platform.c` | what differs between Windows and POSIX systems |
 | `src/gateway.c` | gateway: handshake, relaying frames between servers and clients, connection teardown |
 | `src/gateway_sessions.c` | gateway: which servers and clients are connected under which session key |
 | `src/server.c` | server: one gateway connection, fanned out to one adb server connection per remote client |

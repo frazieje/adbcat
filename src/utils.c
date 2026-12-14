@@ -1,7 +1,6 @@
 #include "utils.h"
 #include <stdio.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <event2/util.h>
 #include <openssl/rand.h>
 #include "protocol.h"
@@ -56,7 +55,7 @@ struct addrinfo *find_reachable_address(struct addrinfo *candidates) {
     struct addrinfo *candidate;
     for (candidate = candidates; candidate != NULL; candidate = candidate->ai_next) {
         evutil_socket_t sock = socket(candidate->ai_family, candidate->ai_socktype, candidate->ai_protocol);
-        if (sock == EVUTIL_INVALID_SOCKET)
+        if (sock == NO_SOCKET)
             continue;
 
         int connected = connect(sock, candidate->ai_addr, candidate->ai_addrlen) == 0;

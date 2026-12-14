@@ -1,7 +1,11 @@
 #ifndef ADBCAT_LOG_H
 #define ADBCAT_LOG_H
 
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(__MINGW_PRINTF_FORMAT)
+/* MinGW can target two C runtimes with different printf dialects */
+#define PRINTF_LIKE(format_index, first_arg) \
+    __attribute__((format(__MINGW_PRINTF_FORMAT, format_index, first_arg)))
+#elif defined(__GNUC__) || defined(__clang__)
 #define PRINTF_LIKE(format_index, first_arg) __attribute__((format(printf, format_index, first_arg)))
 #else
 #define PRINTF_LIKE(format_index, first_arg)

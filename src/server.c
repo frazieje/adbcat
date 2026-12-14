@@ -3,10 +3,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <netdb.h>
 #include <event2/buffer.h>
 #include <event2/bufferevent.h>
 #include <event2/event.h>
+#include <event2/util.h>
 #include <openssl/ssl.h>
 #include "adbcat.h"
 #include "hashtable.h"
@@ -482,7 +482,7 @@ static struct addrinfo *find_adb_server(int port) {
     snprintf(port_str, sizeof(port_str), "%d", port);
     int ret = getaddrinfo("localhost", port_str, &hints, &candidates);
     if (ret != 0) {
-        fprintf(stderr, "Error in getaddrinfo: %s\n", gai_strerror(ret));
+        fprintf(stderr, "Error in getaddrinfo: %s\n", evutil_gai_strerror(ret));
         return NULL;
     }
 
